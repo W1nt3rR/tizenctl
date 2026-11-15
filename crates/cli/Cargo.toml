@@ -1,0 +1,15 @@
+[package]
+name = "tizenctl"
+description = "Command-line control of Samsung Tizen monitor backlight and settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tizenctl"
+path = "src/main.rs"
+
+[dependencies]
+tizen-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true

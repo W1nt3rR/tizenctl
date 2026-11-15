@@ -1,0 +1,79 @@
+//! tizenctl-tray: tray icon, slider flyout, global hotkeys, schedule and power
+//! following for Samsung Tizen monitors' real backlight.
+
+#![windows_subsystem = "windows"]
+
+mod app;
+mod flyout;
+mod gfx;
+mod hotkeys;
+mod icon;
+#[macro_use]
+mod log;
+mod osd;
+mod theme;
+mod worker;
+
+use tizen_core::Config;
+use windows::core::w;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| log::write(&format!("PANIC: {info}"))));
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Single instance: a second launch just opens the existing flyout.
+        let _mutex = CreateMutexW(None, true, w!("Local\\tizenctl-tray-instance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = FindWindowW(app::MAIN_CLASS, None) {
+                let _ = PostMessageW(Some(h), app::WM_APP_SHOW, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+
+        let (cfg, cfg_error) = match Config::load() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e.to_string())),
+        };
+
+        let hinst = GetModuleHandleW(None).expect("module handle");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(app::main_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: app::MAIN_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        // A real (never shown) top-level window, so it receives TaskbarCreated and power broadcasts.
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            app::MAIN_CLASS,
+            w!("tizenctl"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("create main window");
+
+        app::App::init(hwnd, cfg, cfg_error);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        log!("exiting");
+    }
+}

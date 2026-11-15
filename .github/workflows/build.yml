@@ -1,0 +1,123 @@
+name: Build
+
+# Every push and pull request: test and build (binaries attached to the run).
+# Pushing a tag like v0.1.0: also publish a GitHub release with the installer,
+# the portable exes and a portable zip.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $cargo = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $crateVersion = $cargo.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $v = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($v -ne $crateVersion) {
+              Write-Error "Tag $env:GITHUB_REF_NAME does not match the version in Cargo.toml ($crateVersion). Bump [workspace.package] version first."
+              exit 1
+            }
+          } else {
+            $v = "$crateVersion-dev.$($env:GITHUB_SHA.Substring(0,7))"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Building $v"
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build release
+        run: cargo build --workspace --release --locked
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { Write-Error "ISCC.exe not found"; exit 1 }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+
+          # Installer
+          & $env:ISCC /Qp "/DAppVersion=$v" installer\tizenctl.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Portable single exes
+          Copy-Item target\release\tizenctl.exe      dist\tizenctl.exe
+          Copy-Item target\release\tizenctl-tray.exe dist\tizenctl-tray.exe
+
+          # Portable zip with both (the tray app runs tizenctl.exe for setup/pairing)
+          $stage = "stage\tizenctl-$v-x64-portable"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\tizenctl.exe, target\release\tizenctl-tray.exe, README.md $stage
+          Copy-Item LICENSE "$stage\LICENSE.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\tizenctl-$v-x64-portable.zip"
+
+          # Checksums
+          Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content dist\SHA256SUMS.txt
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tizenctl-${{ steps.version.outputs.version }}
+          path: dist/*
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          @"
+          ## Downloads
+
+          | File | What it is |
+          | --- | --- |
+          | ``tizenctl-$v-x64-setup.exe`` | Installer (per user, no admin needed). Start menu entry, optional start with Windows and PATH. |
+          | ``tizenctl-$v-x64-portable.zip`` | Both programs in one folder, nothing installed. |
+          | ``tizenctl-tray.exe`` | Portable tray app on its own. |
+          | ``tizenctl.exe`` | Portable command-line tool on its own. |
+          | ``SHA256SUMS.txt`` | Checksums. |
+
+          First run: turn on **IP Remote** on the monitor (Settings > All Settings > Connection > Network > Expert Settings), then run ``tizenctl setup`` or click the tray icon's prompt. Keep ``tizenctl.exe`` next to ``tizenctl-tray.exe`` so the tray app can run setup and pairing.
+
+          The binaries are not code-signed, so Windows SmartScreen may warn on first launch.
+          "@ | Set-Content notes.md
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --title "tizenctl $v" --notes-file notes.md --generate-notes

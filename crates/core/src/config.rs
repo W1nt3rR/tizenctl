@@ -1,0 +1,281 @@
+//! `%APPDATA%\tizenctl\config.toml`, shared by the CLI and the tray app.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::device::{Device, DEFAULT_PORT};
+use crate::error::{Error, Result};
+use crate::schedule::Schedule;
+use crate::secret;
+use crate::transport::{fingerprint_hex, parse_fingerprint};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Config {
+    pub general: General,
+    #[serde(rename = "monitor")]
+    pub monitors: Vec<Monitor>,
+    pub schedule: Schedule,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FollowPower {
+    /// Never touch monitor power automatically.
+    #[default]
+    Off,
+    /// Turn monitors off when the PC sleeps, on when it resumes.
+    Sleep,
+    /// Also follow Windows turning the displays off and on.
+    Display,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct General {
+    /// Backlight change per hotkey press / CLI `up`/`down`.
+    pub step: i64,
+    /// Move all monitors together from the tray slider.
+    pub link: bool,
+    pub hotkey_up: String,
+    pub hotkey_down: String,
+    /// Show the brightness indicator after a hotkey.
+    pub show_indicator: bool,
+    pub follow_power: FollowPower,
+    /// Also send wake-on-LAN when powering on.
+    pub wake_on_lan: bool,
+    /// For `sunrise` / `sunset` schedule entries.
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        General {
+            step: 3,
+            link: true,
+            hotkey_up: "Ctrl+Alt+PageUp".into(),
+            hotkey_down: "Ctrl+Alt+PageDown".into(),
+            show_indicator: true,
+            follow_power: FollowPower::Off,
+            wake_on_lan: true,
+            latitude: None,
+            longitude: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Monitor {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// DPAPI-protected access token (`dpapi:<hex>`); a plain token is accepted too.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_sha256: String,
+    /// Stable id from `:8001/api/v2/`, used to find the monitor again if its IP changes.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub duid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mac: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub firmware: String,
+    /// Picture modes this monitor accepted during `tizenctl probe --modes`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub picture_modes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub color_tones: Vec<String>,
+    /// Inputs offered in menus.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+}
+
+impl Monitor {
+    pub fn new(name: &str, host: &str) -> Self {
+        Monitor { name: name.into(), host: host.into(), port: DEFAULT_PORT, ..Default::default() }
+    }
+
+    pub fn device(&self) -> Result<Device> {
+        let port = if self.port == 0 { DEFAULT_PORT } else { self.port };
+        let token = if self.token.is_empty() { None } else { Some(secret::unprotect(&self.token)?) };
+        let pin = if self.cert_sha256.is_empty() { None } else { parse_fingerprint(&self.cert_sha256) };
+        Ok(Device::new(&self.host, port).with_token(token, pin))
+    }
+
+    pub fn device_with_timeout(&self, t: Duration) -> Result<Device> {
+        let mut d = self.device()?;
+        d.timeout = t;
+        Ok(d)
+    }
+
+    pub fn store_pairing(&mut self, token: &str, fp: Option<[u8; 32]>) -> Result<()> {
+        self.token = secret::protect(token)?;
+        if let Some(fp) = fp {
+            self.cert_sha256 = fingerprint_hex(&fp);
+        }
+        Ok(())
+    }
+
+    pub fn is_paired(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    pub fn inputs_or_default(&self) -> Vec<String> {
+        if self.inputs.is_empty() {
+            vec!["HDMI1".into(), "HDMI2".into(), "DISPLAY PORT".into()]
+        } else {
+            self.inputs.clone()
+        }
+    }
+}
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("tizenctl")
+}
+
+pub fn path() -> PathBuf {
+    std::env::var_os("TIZENCTL_CONFIG").map(PathBuf::from).unwrap_or_else(|| dir().join("config.toml"))
+}
+
+impl Config {
+    pub fn load() -> Result<Config> {
+        let p = path();
+        match fs::read_to_string(&p) {
+            Ok(s) => Config::parse(&s).map_err(|e| Error::Config(format!("{}: {e}", p.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(Error::Config(format!("{}: {e}", p.display()))),
+        }
+    }
+
+    pub fn parse(s: &str) -> std::result::Result<Config, String> {
+        let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for m in &self.monitors {
+            if m.name.trim().is_empty() {
+                return Err("a [[monitor]] has an empty name".into());
+            }
+            if !seen.insert(m.name.to_ascii_lowercase()) {
+                return Err(format!("monitor name {:?} is used twice", m.name));
+            }
+            if m.host.trim().is_empty() {
+                return Err(format!("monitor {:?} has no host", m.name));
+            }
+        }
+        self.schedule.validate()
+    }
+
+    pub fn to_toml(&self) -> String {
+        let body = toml::to_string_pretty(self).expect("config always serialises");
+        format!("{HEADER}\n{body}")
+    }
+
+    /// Writes atomically (temp file + rename) so the tray never reads half a file.
+    pub fn save(&self) -> Result<()> {
+        let p = path();
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::Config(format!("{}: {e}", parent.display())))?;
+        }
+        let tmp = p.with_extension("toml.tmp");
+        fs::write(&tmp, self.to_toml()).map_err(|e| Error::Config(format!("{}: {e}", tmp.display())))?;
+        fs::rename(&tmp, &p).map_err(|e| Error::Config(format!("{}: {e}", p.display())))
+    }
+
+    pub fn monitor(&self, name: &str) -> Option<&Monitor> {
+        self.monitors.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn monitor_mut(&mut self, name: &str) -> Option<&mut Monitor> {
+        self.monitors.iter_mut().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Resolves `-m` arguments (names, or `all`) to monitors. Empty = all.
+    pub fn select(&self, names: &[String]) -> Result<Vec<&Monitor>> {
+        if self.monitors.is_empty() {
+            return Err(Error::Config("no monitors configured; run `tizenctl setup`".into()));
+        }
+        if names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case("all")) {
+            return Ok(self.monitors.iter().collect());
+        }
+        names
+            .iter()
+            .map(|n| {
+                self.monitor(n).ok_or_else(|| {
+                    Error::Config(format!(
+                        "no monitor named {n:?} (configured: {})",
+                        self.monitors.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ))
+                })
+            })
+            .collect()
+    }
+}
+
+const HEADER: &str = "\
+# tizenctl configuration (shared by tizenctl.exe and tizenctl-tray.exe).
+# The tray app reloads this file automatically when it changes.
+#
+# Hotkeys: modifiers Ctrl, Alt, Shift, Win joined with '+', then a key such as
+#   PageUp, PageDown, Up, Down, F1-F24, A-Z, 0-9, Num+, Num-.
+# follow_power: \"off\", \"sleep\" (PC sleep/resume) or \"display\" (also Windows display off/on).
+#
+# Schedule entries:  [[schedule.entry]]  at = \"07:30\" | \"sunrise\" | \"sunset-30m\" | \"sunrise+1h\"
+#                    backlight = 0..50   monitors = [\"Left\"] (optional, default all)
+# sunrise/sunset need general.latitude and general.longitude.
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut c = Config::default();
+        c.monitors.push(Monitor::new("Left", "192.0.2.10"));
+        c.monitors[0].picture_modes = vec!["GamePC".into()];
+        c.general.latitude = Some(51.5);
+        c.schedule.entries.push(crate::schedule::Entry { at: "sunset-30m".into(), backlight: 20, monitors: vec![] });
+        let s = c.to_toml();
+        assert_eq!(Config::parse(&s).unwrap(), c);
+    }
+
+    #[test]
+    fn empty_and_partial_files_get_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.general.step, 3);
+        let c = Config::parse("[general]\nstep = 5\n[[monitor]]\nname='A'\nhost='1.2.3.4'\n").unwrap();
+        assert_eq!(c.general.step, 5);
+        assert_eq!(c.general.hotkey_up, "Ctrl+Alt+PageUp");
+        assert_eq!(c.monitors[0].port, 0);
+        assert_eq!(c.monitors[0].device().unwrap().port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn rejects_duplicates() {
+        let s = "[[monitor]]\nname='A'\nhost='1'\n[[monitor]]\nname='a'\nhost='2'\n";
+        assert!(Config::parse(s).is_err());
+    }
+
+    #[test]
+    fn select_names() {
+        let mut c = Config::default();
+        c.monitors.push(Monitor::new("Left", "1"));
+        c.monitors.push(Monitor::new("Right", "2"));
+        assert_eq!(c.select(&[]).unwrap().len(), 2);
+        assert_eq!(c.select(&["right".into()]).unwrap()[0].host, "2");
+        assert!(c.select(&["middle".into()]).is_err());
+    }
+}

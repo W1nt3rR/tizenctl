@@ -1,0 +1,29 @@
+[package]
+name = "tizen-core"
+description = "Samsung Tizen IP Control client (backlight and picture settings)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tizen_core"
+
+[dependencies]
+native-tls.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+]
