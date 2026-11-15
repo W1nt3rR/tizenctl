@@ -54,7 +54,9 @@ The binaries are not code-signed, so SmartScreen may warn the first time you run
    right-click menu, or run `tizenctl autostart on`.
 
 A tip: give each monitor a fixed address (a DHCP reservation in your router). If a
-monitor's address does change anyway, tizenctl finds it again by its device ID.
+monitor's address does change anyway, tizenctl finds it again by its device ID: the tray
+app listens for it in the background, and `tizenctl discover --scan` searches the whole
+subnet.
 
 ## Tray app
 
@@ -134,7 +136,11 @@ monitors = ["Left"]               # optional; default is every monitor
 ```
 
 The `[[monitor]]` entries are written by `setup`/`pair`. The access token is encrypted
-with Windows DPAPI, so it only works for your Windows account on this PC.
+with Windows DPAPI, so it only works for your Windows account on this PC. Monitor names
+may use letters, digits, spaces, `-` and `_` (`all` is reserved).
+
+If the file has an error, the tray app keeps running on what it last loaded and never
+overwrites the file; fix the error and it reloads.
 
 How the schedule behaves:
 
@@ -144,7 +150,8 @@ How the schedule behaves:
 
 `follow_power`:
 
-- `"sleep"` turns the monitors off when the PC sleeps and on when it resumes.
+- `"sleep"` turns the monitors off when the PC sleeps and on when you wake it. A wake
+  that Windows starts by itself (maintenance, a wake timer) leaves them off.
 - `"display"` does that too, and also follows Windows turning the displays off and on.
 
 ## What the Odyssey G70D supports

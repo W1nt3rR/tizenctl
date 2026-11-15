@@ -38,9 +38,9 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// Reads one response. Stops at `Content-Length` when present, otherwise at EOF.
-/// A connection reset after a complete body is not an error.
-pub fn read_response<R: Read>(r: &mut R) -> Result<Response> {
+/// Reads one response from `host`. Stops at `Content-Length` when present, otherwise
+/// at EOF. A connection reset after a complete body is not an error.
+pub fn read_response<R: Read>(r: &mut R, host: &str) -> Result<Response> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -50,7 +50,7 @@ pub fn read_response<R: Read>(r: &mut R) -> Result<Response> {
         if buf.len() > MAX_HEADER {
             return Err(Error::Http("header too large".into()));
         }
-        let n = read_some(r, &mut chunk)?;
+        let n = read_some(r, &mut chunk, host)?;
         if n == 0 {
             return Err(Error::Http("connection closed before headers ended".into()));
         }
@@ -82,7 +82,7 @@ pub fn read_response<R: Read>(r: &mut R) -> Result<Response> {
                 return Err(Error::Http("body too large".into()));
             }
             while body.len() < len {
-                let n = read_some(r, &mut chunk)?;
+                let n = read_some(r, &mut chunk, host)?;
                 if n == 0 {
                     return Err(Error::Http(format!("body truncated at {} of {len} bytes", body.len())));
                 }
@@ -92,7 +92,7 @@ pub fn read_response<R: Read>(r: &mut R) -> Result<Response> {
         }
         _ => {
             loop {
-                let n = match read_some(r, &mut chunk) {
+                let n = match read_some(r, &mut chunk, host) {
                     Ok(n) => n,
                     // Without a length, EOF and reset both mean "done".
                     Err(_) if !body.is_empty() => 0,
@@ -114,14 +114,14 @@ pub fn read_response<R: Read>(r: &mut R) -> Result<Response> {
     Ok(Response { status, body })
 }
 
-fn read_some<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+fn read_some<R: Read>(r: &mut R, buf: &mut [u8], host: &str) -> Result<usize> {
     loop {
         match r.read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted) => return Ok(0),
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
-                return Err(Error::Timeout { host: String::new() })
+                return Err(Error::Timeout { host: host.to_string() })
             }
             Err(e) => return Err(Error::Http(e.to_string())),
         }
@@ -185,7 +185,7 @@ mod tests {
 Server: Samsung IP Control Server/1.0\r\nContent-length:42\r\nConnection: close\r\n\r\n\
 {\"code\": -32700, \"message\": \"Parse error\"}";
         for step in [1, 3, 7, 4096] {
-            let r = read_response(&mut Trickle(raw, step)).unwrap();
+            let r = read_response(&mut Trickle(raw, step), "x").unwrap();
             assert_eq!(r.status, 200);
             assert_eq!(r.body, br#"{"code": -32700, "message": "Parse error"}"#);
         }
@@ -194,31 +194,31 @@ Server: Samsung IP Control Server/1.0\r\nContent-length:42\r\nConnection: close\
     #[test]
     fn ignores_trailing_bytes_past_length() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}garbage";
-        assert_eq!(read_response(&mut &raw[..]).unwrap().body, b"{}");
+        assert_eq!(read_response(&mut &raw[..], "x").unwrap().body, b"{}");
     }
 
     #[test]
     fn body_to_eof_without_length() {
         let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":1}";
-        assert_eq!(read_response(&mut &raw[..]).unwrap().body, br#"{"a":1}"#);
+        assert_eq!(read_response(&mut &raw[..], "x").unwrap().body, br#"{"a":1}"#);
     }
 
     #[test]
     fn chunked() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(read_response(&mut &raw[..]).unwrap().body, b"abcde");
+        assert_eq!(read_response(&mut &raw[..], "x").unwrap().body, b"abcde");
     }
 
     #[test]
     fn truncated_body_is_error() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}";
-        assert!(read_response(&mut &raw[..]).is_err());
+        assert!(read_response(&mut &raw[..], "x").is_err());
     }
 
     #[test]
     fn non_http_is_error() {
         let raw = b"MDCSTART<<TLS>>\r\n\r\n";
-        assert!(read_response(&mut &raw[..]).is_err());
+        assert!(read_response(&mut &raw[..], "x").is_err());
     }
 
     #[test]

@@ -89,10 +89,12 @@ impl Worker {
     pub fn job(&self, j: Job) {
         let (m, cv) = &*self.shared;
         let mut g = m.lock().unwrap();
-        // Refreshes are idempotent: never queue two of the same kind.
+        // Refreshes are idempotent: never queue two of the same kind. Power-on can
+        // be asked for twice by one wake (resume and display-on); once is enough.
         let dup = match &j {
             Job::RefreshQuick => g.jobs.iter().any(|x| matches!(x, Job::RefreshQuick | Job::RefreshFull)),
             Job::RefreshFull => g.jobs.iter().any(|x| matches!(x, Job::RefreshFull)),
+            Job::PowerOn { .. } => g.jobs.iter().any(|x| matches!(x, Job::PowerOn { .. })),
             _ => false,
         };
         if !dup {
@@ -234,11 +236,10 @@ fn do_job(dev: &Device, monitor: &Monitor, j: &Job, known: &mut Known) -> Result
             Event::Value(Setting::Backlight, v)
         }
         Job::RefreshFull => {
-            let values = dev.read_all()?;
+            let (values, tv) = dev.read_all_with_tv()?;
             let now = Instant::now();
             known.clear();
             known.extend(values.iter().map(|(s, v)| (*s, (*v, now))));
-            let tv = dev.tv_states().unwrap_or_default();
             let s = |k: &str| tv.get(k).and_then(tizen_core::rpc::as_string);
             Event::Snapshot(Snapshot {
                 values,

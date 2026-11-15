@@ -8,8 +8,10 @@
 //! proves "this is a Samsung IP Control endpoint", not "this is my monitor". The
 //! token is the real credential; the pin stops it being sent to arbitrary hosts.
 
-use std::io;
+use std::cell::Cell;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
 use std::time::Duration;
 
 use native_tls::{Protocol, TlsConnector};
@@ -69,21 +71,58 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     Ok(tcp)
 }
 
-fn connector() -> Result<TlsConnector> {
+fn connector(host: &str) -> Result<TlsConnector> {
     TlsConnector::builder()
         .danger_accept_invalid_certs(true)
         .danger_accept_invalid_hostnames(true)
         .use_sni(false)
         .min_protocol_version(Some(Protocol::Tlsv12))
         .build()
-        .map_err(|e| Error::Tls { host: String::new(), message: e.to_string() })
+        .map_err(|e| Error::Tls { host: host.to_string(), message: e.to_string() })
 }
 
-fn fix_host(e: Error, host: &str) -> Error {
-    match e {
-        Error::Timeout { host: h } if h.is_empty() => Error::Timeout { host: host.to_string() },
-        Error::Tls { host: h, message } if h.is_empty() => Error::Tls { host: host.to_string(), message },
-        other => other,
+/// The socket, remembering the last I/O error it returned.
+///
+/// On Windows native-tls hides the `io::Error` behind a handshake failure (its
+/// `source()` skips it, and the message text is localised), so this is the only
+/// reliable way to tell a handshake timeout or reset from a real TLS problem.
+#[derive(Debug)]
+struct Tracked {
+    tcp: TcpStream,
+    last_error: Rc<Cell<Option<io::ErrorKind>>>,
+}
+
+impl Read for Tracked {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let r = self.tcp.read(buf);
+        match &r {
+            Err(e) => self.last_error.set(Some(e.kind())),
+            // The peer closed the connection: the same network failure as a reset.
+            Ok(0) if !buf.is_empty() => self.last_error.set(Some(io::ErrorKind::UnexpectedEof)),
+            Ok(_) => {}
+        }
+        r
+    }
+}
+
+impl Write for Tracked {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.write(buf).inspect_err(|e| self.last_error.set(Some(e.kind())))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Classifies a failed handshake by the socket error underneath it, if any.
+fn handshake_error(host: &str, socket: Option<io::ErrorKind>, message: String) -> Error {
+    use io::ErrorKind::*;
+    match socket {
+        Some(TimedOut | WouldBlock) => Error::Timeout { host: host.to_string() },
+        Some(kind @ (ConnectionReset | ConnectionAborted | UnexpectedEof | BrokenPipe | NotConnected)) => {
+            Error::Unreachable { host: host.to_string(), source: io::Error::new(kind, message) }
+        }
+        _ => Error::Tls { host: host.to_string(), message },
     }
 }
 
@@ -92,20 +131,11 @@ fn fix_host(e: Error, host: &str) -> Error {
 /// With `pin = Some(fp)`, the request body is only sent after the server's
 /// certificate is confirmed to match.
 pub fn post(host: &str, port: u16, body: &[u8], timeout: Duration, pin: Option<&Fingerprint>) -> Result<Exchange> {
-    post_inner(host, port, body, timeout, pin).map_err(|e| fix_host(e, host))
-}
-
-fn post_inner(host: &str, port: u16, body: &[u8], timeout: Duration, pin: Option<&Fingerprint>) -> Result<Exchange> {
     let tcp = connect_tcp(host, port, timeout)?;
-    let mut tls = connector()?.connect(host, tcp).map_err(|e| match e {
-        native_tls::HandshakeError::Failure(e) => {
-            let msg = e.to_string();
-            if msg.to_ascii_lowercase().contains("timed out") {
-                Error::Timeout { host: host.to_string() }
-            } else {
-                Error::Tls { host: host.to_string(), message: msg }
-            }
-        }
+    let last_error = Rc::new(Cell::new(None));
+    let stream = Tracked { tcp, last_error: Rc::clone(&last_error) };
+    let mut tls = connector(host)?.connect(host, stream).map_err(|e| match e {
+        native_tls::HandshakeError::Failure(e) => handshake_error(host, last_error.get(), e.to_string()),
         native_tls::HandshakeError::WouldBlock(_) => Error::Timeout { host: host.to_string() },
     })?;
 
@@ -131,16 +161,16 @@ fn post_inner(host: &str, port: u16, body: &[u8], timeout: Duration, pin: Option
     }
 
     http::write_post(&mut tls, host, port, body).map_err(|e| io_err(e, host))?;
-    let resp = http::read_response(&mut tls)?;
+    let resp = http::read_response(&mut tls, host)?;
     let _ = tls.shutdown();
     Ok(Exchange { status: resp.status, body: resp.body, fingerprint })
 }
 
 /// Plain HTTP GET, used for discovery (`:8001/api/v2/`).
 pub fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Result<Vec<u8>> {
-    let mut tcp = connect_tcp(host, port, timeout).map_err(|e| fix_host(e, host))?;
+    let mut tcp = connect_tcp(host, port, timeout)?;
     http::write_get(&mut tcp, host, port, path).map_err(|e| io_err(e, host))?;
-    let resp = http::read_response(&mut tcp).map_err(|e| fix_host(e, host))?;
+    let resp = http::read_response(&mut tcp, host)?;
     if resp.status != 200 {
         return Err(Error::Http(format!("HTTP {}", resp.status)));
     }
@@ -158,6 +188,44 @@ fn io_err(e: io::Error, host: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_errors_by_socket_kind() {
+        let e = |k| handshake_error("h", k, "localised text".into());
+        assert!(matches!(e(Some(io::ErrorKind::TimedOut)), Error::Timeout { .. }));
+        assert!(e(Some(io::ErrorKind::ConnectionReset)).is_offline());
+        assert!(matches!(e(None), Error::Tls { .. }));
+        assert!(matches!(e(Some(io::ErrorKind::InvalidData)), Error::Tls { .. }));
+    }
+
+    /// A host that accepts the connection but never answers the handshake, like a
+    /// monitor rejoining the network, must read as a timeout (offline), not TLS.
+    #[test]
+    fn stalled_handshake_is_a_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let (_conn, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+        });
+        let e = post("127.0.0.1", port, b"{}", Duration::from_millis(400), None).unwrap_err();
+        assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+        hold.join().unwrap();
+    }
+
+    /// A connection closed during the handshake is a network problem, not TLS.
+    #[test]
+    fn dropped_handshake_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let drop_it = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            drop(conn);
+        });
+        let e = post("127.0.0.1", port, b"{}", Duration::from_secs(2), None).unwrap_err();
+        drop_it.join().unwrap();
+        assert!(e.is_offline(), "{e:?}");
+    }
 
     #[test]
     fn fingerprint_round_trip() {

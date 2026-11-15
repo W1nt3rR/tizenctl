@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
-use crate::lock::DeviceLock;
+use crate::lock::{NamedLock, PairingMarker};
 use crate::rpc::{self, as_i64, as_string, PAIR_METHOD};
 use crate::settings::{Setting, Target};
 use crate::transport::{self, Fingerprint};
@@ -57,6 +57,9 @@ impl Choice {
     }
 }
 
+/// Every numeric setting, plus the `getTVStates` object.
+pub type Readings = (Vec<(Setting, i64)>, Map<String, Value>);
+
 #[derive(Debug, Clone, Default)]
 pub struct DeviceInfo {
     pub model: String,
@@ -75,13 +78,18 @@ impl Device {
         self
     }
 
-    /// Raw call. Serialised per host across processes, one retry on transient network errors.
+    /// Raw call. Serialised per host across processes, one retry on transient
+    /// network errors for calls that are safe to repeat.
     pub fn call(&self, method: &str, params: Map<String, Value>) -> Result<Value> {
         if method != PAIR_METHOD && self.token.is_none() {
             return Err(Error::NotPaired);
         }
+        if PairingMarker::is_raised(&self.host) {
+            return Err(Error::Busy { host: self.host.clone() });
+        }
         let body = rpc::build_request(method, self.token.as_deref(), &params);
-        let _guard = DeviceLock::acquire(&self.host, self.timeout + Duration::from_secs(2));
+        let _guard = NamedLock::device(&self.host, self.timeout + Duration::from_secs(2));
+        let retry_ok = is_repeatable(method, &params);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -92,7 +100,7 @@ impl Device {
                 rpc::parse_response(method, &ex.body)
             });
             match res {
-                Err(e) if attempt == 1 && e.is_transient() && !matches!(e, Error::Timeout { .. }) => {
+                Err(e) if retry_ok && attempt == 1 && e.is_transient() && !matches!(e, Error::Timeout { .. }) => {
                     std::thread::sleep(Duration::from_millis(150));
                     continue;
                 }
@@ -103,7 +111,13 @@ impl Device {
 
     /// Asks the monitor for a token. Blocks until Allow/Deny is pressed or ~60 s pass.
     /// Returns the token and the certificate fingerprint to pin.
+    ///
+    /// Other calls to this monitor, from any process, fail fast with `Busy` meanwhile,
+    /// so nothing overlaps the long-open pairing connection.
     pub fn pair(&self) -> Result<(String, Option<Fingerprint>)> {
+        let _marker = PairingMarker::raise(&self.host);
+        // Waits for a call already in flight to finish.
+        let _guard = NamedLock::device(&self.host, self.timeout + Duration::from_secs(2));
         let body = rpc::build_request(PAIR_METHOD, None, &Map::new());
         let ex = transport::post(&self.host, self.port, &body, PAIR_TIMEOUT, None)?;
         if ex.status != 200 {
@@ -217,6 +231,12 @@ impl Device {
 
     /// Reads every numeric setting in three calls.
     pub fn read_all(&self) -> Result<Vec<(Setting, i64)>> {
+        self.read_all_with_tv().map(|(values, _)| values)
+    }
+
+    /// Like `read_all`, also returning the `getTVStates` object it fetched
+    /// (input, picture mode, mute...), so callers need not ask for it again.
+    pub fn read_all_with_tv(&self) -> Result<Readings> {
         let mut out = vec![(Setting::Backlight, self.get(Setting::Backlight)?)];
         let video = self.video_states().unwrap_or_default();
         let tv = self.tv_states().unwrap_or_default();
@@ -228,7 +248,34 @@ impl Device {
                 }
             }
         }
-        Ok(out)
+        Ok((out, tv))
+    }
+}
+
+/// Whether a call may be sent again after a network error that might have come
+/// after the monitor acted on it. Getters and absolute setters are; the remote's
+/// keys toggle, and power commands must not be doubled (a second `reboot`, or a
+/// power key that turns the monitor back off).
+fn is_repeatable(method: &str, params: &Map<String, Value>) -> bool {
+    match method {
+        PAIR_METHOD | "remoteKeyControl" => false,
+        "powerControl" => params.is_empty(),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggles_are_never_resent() {
+        let get = Map::new();
+        let set = Device::one("power", json!("powerOff"));
+        assert!(is_repeatable("powerControl", &get));
+        assert!(!is_repeatable("powerControl", &set));
+        assert!(!is_repeatable("remoteKeyControl", &Device::one("remoteKey", json!("power"))));
+        assert!(is_repeatable("backlightControl", &Device::one("backlight", json!(30))));
     }
 }
 

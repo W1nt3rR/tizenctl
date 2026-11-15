@@ -28,8 +28,29 @@ pub const GETTERS: &[&str] = &[
     "speakerSelectControl",
 ];
 
+/// Calls every getter. Stops after the first one if the monitor is unreachable or
+/// rejects the token, instead of waiting out every remaining call.
 pub fn read_all(dev: &Device) -> Vec<(&'static str, Result<Value>)> {
-    GETTERS.iter().map(|m| (*m, dev.call(m, Map::new()))).collect()
+    let mut out = Vec::new();
+    for m in GETTERS {
+        let r = dev.call(m, Map::new());
+        let fatal = r.as_ref().err().is_some_and(is_fatal);
+        out.push((*m, r));
+        if fatal {
+            break;
+        }
+    }
+    out
+}
+
+/// Errors that mean nothing else will work either, unlike "not supported".
+pub fn is_fatal(e: &Error) -> bool {
+    e.is_offline() || e.needs_pairing() || matches!(e, Error::Busy { .. } | Error::CertMismatch { .. } | Error::Tls { .. })
+}
+
+/// The error `discover_*` returns when probing was skipped because it could not be undone.
+pub fn is_skip(e: &Error) -> bool {
+    matches!(e, Error::Other(m) if m.starts_with("skipped:"))
 }
 
 /// Human name for values the API reports as codes.

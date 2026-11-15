@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "tizen-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "native-tls",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "tizenctl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde_json",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "tizenctl-tray"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "tizen-core",

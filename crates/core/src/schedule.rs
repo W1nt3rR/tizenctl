@@ -138,8 +138,10 @@ impl Schedule {
         let fade = Duration::minutes(self.fade_minutes as i64);
         let mut target = value;
         let mut fading = false;
-        if self.fade_minutes > 0 && idx > 0 && *now < since.clone() + fade {
-            let from = events[idx - 1].1;
+        // Fade from the value in force before `since`: the last earlier event, not
+        // a same-time entry that this one overrides.
+        let before = events[..idx].iter().rev().find(|(t, _)| *t < since).map(|(_, v)| *v);
+        if let (true, Some(from)) = (self.fade_minutes > 0 && *now < since.clone() + fade, before) {
             let frac = (now.clone() - since.clone()).num_seconds() as f64 / fade.num_seconds() as f64;
             target = (from as f64 + (value - from) as f64 * frac.clamp(0.0, 1.0)).round() as i64;
             fading = target != value;
@@ -333,6 +335,19 @@ mod tests {
         assert_eq!(p.value, 25);
         assert!(p.fading);
         assert_eq!(s.plan(&at(20, 45), None, "x").unwrap().value, 10);
+    }
+
+    #[test]
+    fn fade_starts_from_previous_period_not_overridden_entry() {
+        let mut s = sched(&[("21:00", 10), ("08:00", 40)]);
+        s.entries.push(Entry { at: "08:00".into(), backlight: 20, monitors: vec!["Right".into()] });
+        s.fade_minutes = 30;
+        // Right glides 10 -> 20, never touching the general entry's 40.
+        assert_eq!(s.plan(&at(8, 0), None, "right").unwrap().value, 10);
+        assert_eq!(s.plan(&at(8, 15), None, "right").unwrap().value, 15);
+        assert_eq!(s.plan(&at(8, 30), None, "right").unwrap().value, 20);
+        // Left still glides 10 -> 40.
+        assert_eq!(s.plan(&at(8, 15), None, "left").unwrap().value, 25);
     }
 
     #[test]

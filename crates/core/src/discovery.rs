@@ -3,6 +3,9 @@
 //! SSDP first (fast, finds everything that answers multicast); a /24 scan of
 //! port 8001 as fallback because multicast often leaves on the wrong adapter
 //! (Hyper-V, VPN) on Windows. Each candidate is confirmed via `:8001/api/v2/`.
+//!
+//! The sweep connects to every address on the subnet, so only an explicit user
+//! action (`setup`, `discover`) may use it; background rediscovery is SSDP only.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
@@ -13,7 +16,7 @@ use serde_json::Value;
 
 use crate::transport;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Found {
     pub host: String,
     pub name: String,
@@ -22,15 +25,27 @@ pub struct Found {
     pub mac: String,
     pub os: String,
     pub power: String,
+    /// `wireless` or `wired`, as the device reports it.
+    pub network: String,
+}
+
+/// When to sweep the subnet on top of SSDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sweep {
+    /// SSDP only. For anything automatic.
+    Never,
+    /// Sweep when SSDP found nothing.
+    IfNothingFound,
+    Always,
 }
 
 const SSDP_ADDR: &str = "239.255.255.250:1900";
 const SEARCH_TARGETS: &[&str] = &["urn:samsung.com:device:RemoteControlReceiver:1", "urn:dial-multiscreen-org:service:dial:1"];
 
-/// Finds monitors. `scan` forces the subnet sweep even if SSDP found something.
-pub fn discover(wait: Duration, scan: bool) -> Vec<Found> {
+/// Finds monitors.
+pub fn discover(wait: Duration, sweep: Sweep) -> Vec<Found> {
     let mut hosts: BTreeSet<Ipv4Addr> = ssdp(wait).into_iter().collect();
-    if scan || hosts.is_empty() {
+    if sweep == Sweep::Always || (sweep == Sweep::IfNothingFound && hosts.is_empty()) {
         hosts.extend(sweep_subnet());
     }
     let found = Arc::new(Mutex::new(Vec::new()));
@@ -56,7 +71,30 @@ pub fn discover(wait: Duration, scan: bool) -> Vec<Found> {
 /// Asks `:8001/api/v2/` what a host is. None if it is not a Samsung Tizen device.
 pub fn identify(host: &str) -> Option<Found> {
     let body = transport::http_get(host, 8001, "/api/v2/", Duration::from_secs(3)).ok()?;
-    parse_api_v2(host, &body)
+    let mut f = parse_api_v2(host, &body)?;
+    // The device only reports its Wi-Fi MAC. On Ethernet, wake-on-LAN needs the
+    // wired adapter's, which the ARP table has (we just talked to it).
+    if f.network.eq_ignore_ascii_case("wired") {
+        if let Some(mac) = host.parse().ok().and_then(arp_mac) {
+            f.mac = mac;
+        }
+    }
+    Some(f)
+}
+
+/// The MAC address answering for `ip` on the local network.
+fn arp_mac(ip: Ipv4Addr) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::SendARP;
+    let mut mac = [0u8; 8];
+    let mut len = mac.len() as u32;
+    // IPAddr is the address in network byte order, i.e. the octets in memory order.
+    let dest = u32::from_ne_bytes(ip.octets());
+    let r = unsafe { SendARP(dest, 0, mac.as_mut_ptr().cast(), &mut len) };
+    (r == 0 && len == 6).then(|| format_mac(&mac[..6]))
+}
+
+fn format_mac(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":")
 }
 
 pub fn parse_api_v2(host: &str, body: &[u8]) -> Option<Found> {
@@ -76,6 +114,7 @@ pub fn parse_api_v2(host: &str, body: &[u8]) -> Option<Found> {
         mac: s("wifiMac"),
         os,
         power: s("PowerState"),
+        network: s("networkType"),
     })
 }
 
@@ -174,12 +213,18 @@ mod tests {
 
     #[test]
     fn parses_g70d_reply() {
-        let body = br#"{"device":{"OS":"Tizen","PowerState":"on","duid":"uuid:00000000-0000-test","id":"uuid:00000000-0000-test","modelName":"LS32DG702EUXDU","name":"32&quot; Odyssey G7 Left","type":"Samsung SmartTV","wifiMac":"02:11:22:33:44:55"},"name":"x"}"#;
+        let body = br#"{"device":{"OS":"Tizen","PowerState":"on","duid":"uuid:00000000-0000-test","id":"uuid:00000000-0000-test","modelName":"LS32DG702EUXDU","name":"32&quot; Odyssey G7 Left","networkType":"wireless","type":"Samsung SmartTV","wifiMac":"02:11:22:33:44:55"},"name":"x"}"#;
         let f = parse_api_v2("192.0.2.10", body).unwrap();
         assert_eq!(f.name, "32\" Odyssey G7 Left");
         assert_eq!(f.model, "LS32DG702EUXDU");
         assert_eq!(f.duid, "uuid:00000000-0000-test");
         assert_eq!(f.mac, "02:11:22:33:44:55");
+        assert_eq!(f.network, "wireless");
+    }
+
+    #[test]
+    fn mac_format() {
+        assert_eq!(format_mac(&[2, 0x11, 0x22, 0x33, 0x44, 0x5f]), "02:11:22:33:44:5F");
     }
 
     #[test]

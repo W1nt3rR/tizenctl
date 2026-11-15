@@ -8,8 +8,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 use tizen_core::config::{self, Config, Monitor};
-use tizen_core::device::Device;
-use tizen_core::discovery::{self, Found};
+use tizen_core::device::{Device, DEFAULT_PORT};
+use tizen_core::discovery::{self, Sweep};
 use tizen_core::power::{self, WakeOutcome};
 use tizen_core::{autostart, probe, Choice, Error, Setting, Target};
 
@@ -227,12 +227,14 @@ fn run(cli: &Cli) -> R<bool> {
         Cmd::Setup { scan } => setup(&mut cfg, *scan),
         Cmd::Add { name, host, port, token_file } => add(&mut cfg, name, host, *port, token_file.as_ref()),
         Cmd::Remove { name } => {
-            let before = cfg.monitors.len();
-            cfg.monitors.retain(|m| !m.name.eq_ignore_ascii_case(name));
-            if cfg.monitors.len() == before {
-                return Err(Error::Config(format!("no monitor named {name:?}")));
-            }
-            cfg.save()?;
+            Config::update(|c| {
+                let before = c.monitors.len();
+                c.monitors.retain(|m| !m.name.eq_ignore_ascii_case(name));
+                if c.monitors.len() == before {
+                    return Err(Error::Config(format!("no monitor named {name:?}")));
+                }
+                Ok(())
+            })?;
             println!("Removed {name}.");
             Ok(true)
         }
@@ -336,8 +338,7 @@ fn step_backlight(cli: &Cli, cfg: &Config, delta: i64) -> R<bool> {
 
 fn status(m: &Monitor, d: &Device) -> R<Out> {
     let power = d.get_choice(Choice::Power)?;
-    let tv = d.tv_states().unwrap_or_default();
-    let all = d.read_all().unwrap_or_default();
+    let (all, tv) = d.read_all_with_tv().unwrap_or_default();
     let ess = d.get_choice(Choice::EnergySaving).ok();
     let tone = d.get_choice(Choice::ColorTone).ok();
     let s = |k: &str| tv.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
@@ -431,37 +432,36 @@ fn yes(q: &str, default_yes: bool) -> bool {
     }
 }
 
-fn find_configured<'a>(cfg: &'a Config, f: &Found) -> Option<&'a Monitor> {
-    cfg.monitors.iter().find(|m| (!m.duid.is_empty() && m.duid == f.duid) || m.host == f.host)
+fn sweep(scan: bool) -> Sweep {
+    if scan {
+        Sweep::Always
+    } else {
+        Sweep::IfNothingFound
+    }
 }
 
-/// Updates hosts of configured monitors whose duid now answers at a different address.
-fn update_moved(cfg: &mut Config, found: &[Found]) -> Vec<String> {
-    let mut moved = Vec::new();
-    for f in found {
-        if let Some(m) = cfg.monitors.iter_mut().find(|m| !m.duid.is_empty() && m.duid == f.duid && m.host != f.host) {
-            moved.push(format!("{}: {} -> {}", m.name, m.host, f.host));
-            m.host = f.host.clone();
-        }
+/// Points configured monitors at their new address when they moved; saves if any did.
+fn update_moved(cfg: &mut Config, found: &[discovery::Found]) -> R<Vec<String>> {
+    if cfg.clone().update_hosts(found).is_empty() {
+        return Ok(Vec::new());
     }
-    moved
+    let (fresh, moved) = Config::update(|c| Ok(c.update_hosts(found)))?;
+    *cfg = fresh;
+    Ok(moved)
 }
 
 fn discover_cmd(cli: &Cli, cfg: &mut Config, scan: bool) -> R<bool> {
     if !cli.json {
         println!("Searching...");
     }
-    let found = discovery::discover(Duration::from_millis(2500), scan);
-    let moved = update_moved(cfg, &found);
-    if !moved.is_empty() {
-        cfg.save()?;
-    }
+    let found = discovery::discover(Duration::from_millis(2500), sweep(scan));
+    let moved = update_moved(cfg, &found)?;
     if cli.json {
         let v: Vec<Value> = found
             .iter()
             .map(|f| {
                 json!({"host": f.host, "name": f.name, "model": f.model, "duid": f.duid, "mac": f.mac,
-                       "configured_as": find_configured(cfg, f).map(|m| m.name.clone())})
+                       "configured_as": cfg.find_found(f).map(|m| m.name.clone())})
             })
             .collect();
         println!("{}", Value::Array(v));
@@ -472,14 +472,14 @@ fn discover_cmd(cli: &Cli, cfg: &mut Config, scan: bool) -> R<bool> {
         return Ok(false);
     }
     for f in &found {
-        let ipc = port_open(&f.host, 1516);
+        let ipc = port_open(&f.host, DEFAULT_PORT);
         println!(
             "{:<16} {:<28} {:<16} {}{}",
             f.host,
             f.name,
             f.model,
             if ipc { "IP Remote on" } else { "IP Remote OFF" },
-            find_configured(cfg, f).map(|m| format!("  (configured as {})", m.name)).unwrap_or_default()
+            cfg.find_found(f).map(|m| format!("  (configured as {})", m.name)).unwrap_or_default()
         );
     }
     for m in moved {
@@ -501,11 +501,10 @@ const ENABLE_IP_REMOTE: &str =
 
 fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
     println!("Searching for Samsung Tizen monitors...");
-    let found = discovery::discover(Duration::from_millis(2500), scan);
-    for m in update_moved(cfg, &found) {
+    let found = discovery::discover(Duration::from_millis(2500), sweep(scan));
+    for m in update_moved(cfg, &found)? {
         println!("Updated address: {m}");
     }
-    cfg.save()?;
     if found.is_empty() {
         println!("No monitors found. Make sure they are on and on the same network, then try `tizenctl setup --scan`.");
         println!("You can also add one by address: tizenctl add NAME IP");
@@ -515,7 +514,7 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
     for f in &found {
         println!();
         println!("{}  {}  ({})", f.host, f.name, f.model);
-        if let Some(existing) = find_configured(cfg, f) {
+        if let Some(existing) = cfg.find_found(f) {
             let name = existing.name.clone();
             let healthy = existing.device().and_then(|d| d.get(Setting::Backlight)).is_ok();
             if healthy {
@@ -531,9 +530,9 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
         if !yes("  Add this monitor?", true) {
             continue;
         }
-        if !port_open(&f.host, 1516) {
+        if !port_open(&f.host, DEFAULT_PORT) {
             println!("  IP Remote is off. {ENABLE_IP_REMOTE}");
-            if !yes("  Done? Check again", true) || !port_open(&f.host, 1516) {
+            if !yes("  Done? Check again", true) || !port_open(&f.host, DEFAULT_PORT) {
                 println!("  Skipped (port 1516 still closed).");
                 all_ok = false;
                 continue;
@@ -541,15 +540,18 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
         }
         let taken: Vec<String> = cfg.monitors.iter().map(|m| m.name.clone()).collect();
         let mut name = prompt("  Name", &discovery::suggest_name(&f.name, &taken));
-        while cfg.monitor(&name).is_some() || name.is_empty() {
-            name = prompt("  That name is taken; another name", "");
+        loop {
+            let problem = if cfg.monitor(&name).is_some() { Some(format!("{name:?} is taken")) } else { config::check_name(&name).err() };
+            match problem {
+                None => break,
+                Some(p) => name = prompt(&format!("  {p}. Another name"), ""),
+            }
         }
         let mut m = Monitor::new(&name, &f.host);
         m.duid = f.duid.clone();
         m.mac = f.mac.clone();
         m.model = f.model.clone();
-        cfg.monitors.push(m);
-        cfg.save()?;
+        add_monitor(cfg, m)?;
         all_ok &= pair_one(cfg, &name)?;
     }
     println!();
@@ -563,28 +565,34 @@ fn pair_one(cfg: &mut Config, name: &str) -> R<bool> {
     let m = cfg.monitor(name).ok_or_else(|| Error::Config(format!("no monitor named {name:?}")))?.clone();
     println!("  Pairing {name}: an Allow prompt will appear on that monitor. Press Allow (60 s).");
     println!("  (The prompt only shows while a PC/HDMI input is on screen, not the Samsung Home screen.)");
-    let dev = Device::new(&m.host, if m.port == 0 { 1516 } else { m.port });
+    let dev = Device::new(&m.host, m.effective_port());
     match dev.pair() {
         Ok((token, fp)) => {
+            let mut paired = m.clone();
+            paired.store_pairing(&token, fp)?;
             let mut info = None;
-            {
-                let mm = cfg.monitor_mut(name).unwrap();
-                mm.store_pairing(&token, fp)?;
-                if let Ok(d) = mm.device() {
-                    match d.get(Setting::Backlight) {
-                        Ok(v) => println!("  Paired. Current brightness: {v}"),
-                        Err(e) => println!("  Paired, but reading brightness failed: {e}"),
-                    }
-                    info = d.info().ok();
+            if let Ok(d) = paired.device() {
+                match d.get(Setting::Backlight) {
+                    Ok(v) => println!("  Paired. Current brightness: {v}"),
+                    Err(e) => println!("  Paired, but reading brightness failed: {e}"),
                 }
+                info = d.info().ok();
+            }
+            // Pairing waited up to a minute: save into the file as it is now, so
+            // changes the tray made meanwhile are kept.
+            *cfg = Config::update(|c| {
+                let mm = c.monitor_mut(name).ok_or_else(|| Error::Config(format!("{name:?} was removed from the config while pairing")))?;
+                mm.token = paired.token.clone();
+                mm.cert_sha256 = paired.cert_sha256.clone();
                 if let Some(i) = &info {
                     mm.firmware = i.firmware.clone();
                     if mm.model.is_empty() {
                         mm.model = i.model.clone();
                     }
                 }
-            }
-            cfg.save()?;
+                Ok(())
+            })?
+            .0;
             Ok(true)
         }
         Err(Error::Unauthorized) => {
@@ -598,7 +606,21 @@ fn pair_one(cfg: &mut Config, name: &str) -> R<bool> {
     }
 }
 
+/// Adds a monitor to the config file (as it is on disk now) and to `cfg`.
+fn add_monitor(cfg: &mut Config, m: Monitor) -> R<()> {
+    *cfg = Config::update(|c| {
+        if c.monitor(&m.name).is_some() {
+            return Err(Error::Config(format!("a monitor named {:?} already exists", m.name)));
+        }
+        c.monitors.push(m);
+        Ok(())
+    })?
+    .0;
+    Ok(())
+}
+
 fn add(cfg: &mut Config, name: &str, host: &str, port: Option<u16>, token_file: Option<&PathBuf>) -> R<bool> {
+    config::check_name(name).map_err(Error::Config)?;
     if cfg.monitor(name).is_some() {
         return Err(Error::Config(format!("a monitor named {name:?} already exists")));
     }
@@ -613,14 +635,13 @@ fn add(cfg: &mut Config, name: &str, host: &str, port: Option<u16>, token_file: 
     }
     match token_file {
         None => {
-            cfg.monitors.push(m);
-            cfg.save()?;
+            add_monitor(cfg, m)?;
             pair_one(cfg, name)
         }
         Some(path) => {
             let raw = std::fs::read_to_string(path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
             let token = extract_token(&raw).ok_or_else(|| Error::Config("no token found in that file".into()))?;
-            let probe_dev = Device::new(host, if m.port == 0 { 1516 } else { m.port });
+            let probe_dev = Device::new(host, m.effective_port());
             let fp = probe_dev.fetch_fingerprint()?;
             let dev = probe_dev.with_token(Some(token.clone()), fp);
             let v = dev.get(Setting::Backlight)?;
@@ -628,8 +649,7 @@ fn add(cfg: &mut Config, name: &str, host: &str, port: Option<u16>, token_file: 
             if let Ok(i) = dev.info() {
                 m.firmware = i.firmware;
             }
-            cfg.monitors.push(m);
-            cfg.save()?;
+            add_monitor(cfg, m)?;
             println!("Added {name} with the existing token. Current brightness: {v}");
             Ok(true)
         }
@@ -652,27 +672,41 @@ fn extract_token(raw: &str) -> Option<String> {
 fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
     let names: Vec<String> = cfg.select(&cli.monitors)?.iter().map(|m| m.name.clone()).collect();
     let mut report = Map::new();
+    let mut all_ok = true;
     for name in &names {
         let dev = cfg.monitor(name).unwrap().device()?;
         let mut entry = Map::new();
         if !cli.json {
             println!("== {name}");
         }
+        let mut fatal = None;
         for (method, r) in probe::read_all(&dev) {
-            match &r {
+            match r {
                 Ok(v) => {
                     if !cli.json {
                         println!("  {method:<30} {v}");
                     }
-                    entry.insert(method.into(), v.clone());
+                    entry.insert(method.into(), v);
                 }
                 Err(e) => {
                     if !cli.json {
                         println!("  {method:<30} -- {e}");
                     }
                     entry.insert(method.into(), json!({"error": e.to_string()}));
+                    if probe::is_fatal(&e) {
+                        fatal = Some(e);
+                    }
                 }
             }
+        }
+        if let Some(e) = fatal {
+            // Unreachable or not paired: the remaining calls would fail the same way.
+            if !cli.json {
+                println!("  stopped: {}", explain(&e));
+            }
+            all_ok = false;
+            report.insert(name.clone(), Value::Object(entry));
+            continue;
         }
         if modes {
             if !cli.json {
@@ -684,34 +718,48 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
                     println!("    accepted: {m}");
                 }
             };
-            let skipped = |what: &str, e: &Error| {
+            let mut failed = |what: &str, e: &Error| {
                 if !quiet {
                     println!("  {what}: {e}");
+                }
+                // A skip (current value cannot be restored) is expected; anything else is a failure.
+                if !probe::is_skip(e) {
+                    all_ok = false;
                 }
             };
             let pm = probe::discover_picture_modes(&dev, show);
             if let Err(e) = &pm {
-                skipped("picture modes", e);
+                failed("picture modes", e);
             }
             if !cli.json {
                 println!("  Finding colour tones...");
             }
             let ct = probe::discover_color_tones(&dev, show);
             if let Err(e) = &ct {
-                skipped("colour tones", e);
+                failed("colour tones", e);
             }
-            let mm = cfg.monitor_mut(name).unwrap();
-            if let Ok(pm) = pm {
+            let (pm, ct) = (pm.ok(), ct.ok());
+            if let Some(pm) = &pm {
                 entry.insert("pictureModes".into(), json!(pm));
-                mm.picture_modes = pm;
             }
-            if let Ok(ct) = ct {
+            if let Some(ct) = &ct {
                 entry.insert("colorTones".into(), json!(ct));
-                mm.color_tones = ct;
             }
-            cfg.save()?;
-            if !cli.json {
-                println!("  Saved to config.");
+            if pm.is_some() || ct.is_some() {
+                *cfg = Config::update(|c| {
+                    let mm = c.monitor_mut(name).ok_or_else(|| Error::Config(format!("{name:?} was removed from the config")))?;
+                    if let Some(pm) = pm {
+                        mm.picture_modes = pm;
+                    }
+                    if let Some(ct) = ct {
+                        mm.color_tones = ct;
+                    }
+                    Ok(())
+                })?
+                .0;
+                if !cli.json {
+                    println!("  Saved to config.");
+                }
             }
         }
         report.insert(name.clone(), Value::Object(entry));
@@ -719,7 +767,7 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
     if cli.json {
         println!("{}", Value::Object(report));
     }
-    Ok(true)
+    Ok(all_ok)
 }
 
 fn autostart_cmd(state: Option<OnOff>) -> R<bool> {

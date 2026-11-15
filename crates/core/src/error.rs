@@ -27,6 +27,9 @@ pub enum Error {
     #[error("this monitor has no paired token yet; run `tizenctl pair`")]
     NotPaired,
 
+    #[error("{host} is being paired; press Allow on the monitor, then try again")]
+    Busy { host: String },
+
     #[error("`{method}` is not available on this monitor in its current mode (code {code})")]
     NotSupported { method: String, code: i64 },
 

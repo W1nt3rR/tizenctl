@@ -59,6 +59,8 @@ pub struct Flyout {
     drag: Cell<Option<Hit>>,
     wheel: Cell<i32>,
     layout: RefCell<Layout>,
+    /// Content height (DIPs) the window was last sized for.
+    height: Cell<f32>,
 }
 
 impl Flyout {
@@ -160,6 +162,19 @@ impl Flyout {
         }
     }
 
+    /// Worker results can add or remove lines (errors, notes): resize when the
+    /// content height changed, so the footer is never pushed off the bottom.
+    pub fn refit(&self) {
+        let Some(app) = app() else { return };
+        if !self.visible.get() {
+            return;
+        }
+        if (self.compose(app, None).height - self.height.get()).abs() > 0.5 {
+            self.position(app);
+        }
+        self.invalidate();
+    }
+
     pub fn tab_clamp(&self, n: usize) {
         if self.tab.get() >= n {
             self.tab.set(0);
@@ -182,6 +197,7 @@ impl Flyout {
             self.dpi.set(dpi);
             let scale = dpi / 96.0;
             let h_dip = self.compose(app, None).height;
+            self.height.set(h_dip);
             let w = (WIDTH * scale).round() as i32;
             let h = (h_dip * scale).round() as i32;
             let m = (12.0 * scale) as i32;

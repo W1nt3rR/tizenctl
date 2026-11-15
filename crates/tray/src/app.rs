@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use tizen_core::config::{self, Config, FollowPower};
-use tizen_core::discovery::{self, Found};
+use tizen_core::discovery::{self, Found, Sweep};
 use tizen_core::probe::display_choice;
 use tizen_core::schedule::Runner;
 use tizen_core::{autostart, Choice, Setting, Target};
@@ -40,6 +40,11 @@ const HOTKEY_DOWN: i32 = 2;
 const TIMER_SCHEDULE: usize = 1;
 const TIMER_CONFIG: usize = 2;
 const TIMER_REFRESH: usize = 3;
+
+/// Background rediscovery (SSDP only) while a monitor is offline: first after this
+/// long, then backing off to the maximum while nothing turns up.
+const DISCOVERY_MIN: Duration = Duration::from_secs(5 * 60);
+const DISCOVERY_MAX: Duration = Duration::from_secs(60 * 60);
 
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
@@ -121,6 +126,7 @@ pub struct App {
     power_notify: Cell<Option<HPOWERNOTIFY>>,
     display_events_seen: Cell<u32>,
     last_discovery: Cell<Option<Instant>>,
+    discovery_interval: Cell<Duration>,
     discovering: Cell<bool>,
     pub hotkey_problem: RefCell<Option<String>>,
     menu_actions: RefCell<HashMap<u32, MenuAction>>,
@@ -175,6 +181,7 @@ impl App {
             power_notify: Cell::new(None),
             display_events_seen: Cell::new(0),
             last_discovery: Cell::new(None),
+            discovery_interval: Cell::new(DISCOVERY_MIN),
             discovering: Cell::new(false),
             hotkey_problem: RefCell::new(None),
             menu_actions: RefCell::new(HashMap::new()),
@@ -264,12 +271,34 @@ impl App {
         }
     }
 
-    /// Saves a change made from the UI without triggering a reload.
-    fn save_config(&self) {
-        let r = self.cfg.borrow().save();
-        match r {
-            Ok(()) => self.cfg_stamp.set(config_mtime()),
-            Err(e) => log!("saving config failed: {e}"),
+    /// Applies a change made from the UI. `f` is applied to the file as it is on disk
+    /// now, so edits made there (or by the CLI) since the last reload are kept, and a
+    /// file that does not parse is never overwritten. If saving fails, the change
+    /// still applies to the running app. `f` runs twice, so it must set values, not
+    /// toggle them. Returns true if the config was reloaded and re-applied.
+    fn update_config(&self, f: impl Fn(&mut Config)) -> bool {
+        match Config::update(|c| {
+            f(c);
+            Ok(())
+        }) {
+            Ok((fresh, ())) => {
+                self.cfg_stamp.set(config_mtime());
+                let mut expected = self.cfg.borrow().clone();
+                f(&mut expected);
+                let changed_on_disk = expected != fresh;
+                *self.cfg.borrow_mut() = fresh;
+                if changed_on_disk {
+                    log!("config had changed on disk; reloaded");
+                    self.apply_config();
+                }
+                changed_on_disk
+            }
+            Err(e) => {
+                log!("saving config failed: {e}");
+                f(&mut self.cfg.borrow_mut());
+                self.notify("Change not saved to the config file", &format!("{e}"), true, BalloonAction::None);
+                false
+            }
         }
     }
 
@@ -448,13 +477,17 @@ impl App {
         {
             let mut mons = self.mons.borrow_mut();
             let Some(m) = mons.get_mut(i) else { return };
-            if !m.usable() {
+            if m.needs_pair {
                 return;
             }
             // Optimistic display only; the worker applies the step to the monitor's
-            // real current value and reports back.
-            if let Some(v) = m.values.get(&s).copied() {
-                m.values.insert(s, s.clamp(v + delta));
+            // real current value and reports back. A monitor marked offline still gets
+            // the step: it may be back (switched on with its own button, or one request
+            // timed out), and a success marks it online again.
+            if m.online != Some(false) {
+                if let Some(v) = m.values.get(&s).copied() {
+                    m.values.insert(s, s.clamp(v + delta));
+                }
             }
         }
         if let Some(w) = self.workers.borrow().get(i) {
@@ -513,11 +546,8 @@ impl App {
     }
 
     pub fn toggle_link(&self) {
-        {
-            let mut c = self.cfg.borrow_mut();
-            c.general.link = !c.general.link;
-        }
-        self.save_config();
+        let link = !self.cfg.borrow().general.link;
+        self.update_config(|c| c.general.link = link);
         self.flyout.invalidate();
     }
 
@@ -529,11 +559,17 @@ impl App {
         }
         let i = msg.index;
         let mut warn_pair = None;
+        let mut came_back = false;
+        let mut retry_schedule = None;
         {
             let mut mons = self.mons.borrow_mut();
             let Some(m) = mons.get_mut(i) else { return };
             let ok = !matches!(msg.event, Event::Error { .. });
             if ok {
+                if m.online == Some(false) {
+                    log!("{}: back online", m.name);
+                    came_back = true;
+                }
                 m.online = Some(true);
                 m.offline_since = None;
                 m.error = None;
@@ -566,6 +602,11 @@ impl App {
                 Event::Mute(on) => m.mute = Some(on),
                 Event::PowerDone(p) => m.power = Some(p),
                 Event::Error { what, err, offline, unauthorized, refused } => {
+                    // The schedule marks a value applied when it sends it. Unless the
+                    // monitor refused it outright, let the next tick send it again.
+                    if what == Setting::Backlight.name() && !refused {
+                        retry_schedule = Some(m.name.clone());
+                    }
                     if offline {
                         if m.online != Some(false) {
                             log!("{}: offline ({err})", m.name);
@@ -591,6 +632,14 @@ impl App {
                 }
             }
         }
+        if let Some(name) = retry_schedule {
+            self.runner.borrow_mut().forget(&name);
+        }
+        if came_back {
+            // Power, input and mode may all have changed while it was away.
+            self.job(i, Job::RefreshFull);
+            self.discovery_interval.set(DISCOVERY_MIN);
+        }
         if let Some(name) = warn_pair {
             log!("{name}: token rejected");
             self.notify(
@@ -601,7 +650,8 @@ impl App {
             );
         }
         self.update_tooltip();
-        self.flyout.invalidate();
+        // Errors and notes add lines to the panel.
+        self.flyout.refit();
         self.osd.refresh();
     }
 
@@ -716,13 +766,14 @@ impl App {
         let follow = self.cfg.borrow().general.follow_power;
         match wp.0 as u32 {
             PBT_APMSUSPEND if follow != FollowPower::Off => self.power_off_now(),
+            // Sent for every resume, including unattended ones (scheduled maintenance,
+            // wake timers, wake-on-LAN): refresh, but don't light up the monitors.
             PBT_APMRESUMEAUTOMATIC => {
-                if follow != FollowPower::Off {
-                    self.power_all(true, "PC resumed");
-                }
                 self.runner.borrow_mut().reset();
                 self.refresh_all(true);
             }
+            // Sent only when a person woke the PC.
+            PBT_APMRESUMESUSPEND if follow != FollowPower::Off => self.power_all(true, "PC resumed by the user"),
             PBT_POWERSETTINGCHANGE if follow == FollowPower::Display => {
                 let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
                 if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE {
@@ -750,7 +801,7 @@ impl App {
     fn maybe_rediscover(&self) {
         let stale = self.mons.borrow().iter().any(|m| m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
         let has_duid = self.cfg.borrow().monitors.iter().any(|m| !m.duid.is_empty());
-        let recent = self.last_discovery.get().is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+        let recent = self.last_discovery.get().is_some_and(|t| t.elapsed() < self.discovery_interval.get());
         if !stale || !has_duid || recent || self.discovering.get() {
             return;
         }
@@ -758,7 +809,9 @@ impl App {
         self.last_discovery.set(Some(Instant::now()));
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let found = Box::new(discovery::discover(Duration::from_millis(2500), false));
+            // Never sweep the subnet from the background: this also runs on networks
+            // that aren't the user's, and can't find a monitor that is simply off.
+            let found = Box::new(discovery::discover(Duration::from_millis(2500), Sweep::Never));
             let ptr = Box::into_raw(found);
             let hwnd = HWND(hwnd_raw as *mut _);
             if unsafe { PostMessageW(Some(hwnd), WM_APP_DISCOVERED, WPARAM(0), LPARAM(ptr as isize)) }.is_err() {
@@ -769,19 +822,19 @@ impl App {
 
     fn on_discovered(&self, found: Vec<Found>) {
         self.discovering.set(false);
-        let mut changed = false;
-        {
-            let mut cfg = self.cfg.borrow_mut();
-            for f in &found {
-                if let Some(m) = cfg.monitors.iter_mut().find(|m| !m.duid.is_empty() && m.duid == f.duid && m.host != f.host) {
-                    log!("{} moved from {} to {}", m.name, m.host, f.host);
-                    m.host = f.host.clone();
-                    changed = true;
-                }
-            }
+        let moved = self.cfg.borrow().clone().update_hosts(&found);
+        if moved.is_empty() {
+            // Most likely the monitor is just off. Ask less often.
+            self.discovery_interval.set((self.discovery_interval.get() * 2).min(DISCOVERY_MAX));
+            return;
         }
-        if changed {
-            self.save_config();
+        for m in &moved {
+            log!("moved: {m}");
+        }
+        self.discovery_interval.set(DISCOVERY_MIN);
+        if !self.update_config(|c| {
+            c.update_hosts(&found);
+        }) {
             self.apply_config();
         }
     }
@@ -965,11 +1018,8 @@ impl App {
             MenuAction::Refresh => self.refresh_all(true),
             MenuAction::ToggleLink => self.toggle_link(),
             MenuAction::ToggleSchedule => {
-                {
-                    let mut c = self.cfg.borrow_mut();
-                    c.schedule.enabled = !c.schedule.enabled;
-                }
-                self.save_config();
+                let on = !self.cfg.borrow().schedule.enabled;
+                self.update_config(|c| c.schedule.enabled = on);
                 self.runner.borrow_mut().reset();
                 self.schedule_tick();
             }
@@ -988,8 +1038,7 @@ impl App {
                 self.schedule_tick();
             }
             MenuAction::Follow(f) => {
-                self.cfg.borrow_mut().general.follow_power = f;
-                self.save_config();
+                self.update_config(|c| c.general.follow_power = f);
                 let cfg = self.cfg.borrow().clone();
                 self.register_power(&cfg);
             }
@@ -1014,7 +1063,7 @@ impl App {
             }
             MenuAction::OpenConfig => {
                 if !config::path().exists() {
-                    self.save_config();
+                    self.update_config(|_| {});
                 }
                 open_file(&config::path());
             }
