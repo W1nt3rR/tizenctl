@@ -25,6 +25,10 @@ pub mod glyph {
     pub const MUTE: &str = "\u{E74F}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const CHEVRON_UP: &str = "\u{E70E}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const ERROR: &str = "\u{E783}";
+    pub const SYNC: &str = "\u{E895}";
+    pub const DOWNLOAD: &str = "\u{E896}";
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

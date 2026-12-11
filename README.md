@@ -96,7 +96,8 @@ How it installs depends on how you got tizenctl:
   overwritten.
 
 Turn automatic checks off with **Updates › Check automatically**, or
-`check_updates = false` in the config file. **Check for updates now** works either way.
+`check_updates = false` in the config file. **Check for updates now** works either way; it
+opens the panel, which shows the result.
 From the command line, `tizenctl update --check` only checks, and `tizenctl update`
 installs the new version the same way.
 

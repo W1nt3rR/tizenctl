@@ -3,7 +3,8 @@
 //!
 //! With `check_updates` on, the first check runs a minute after start and then
 //! twice a day. A newer release shows a notification once, an "Update and
-//! restart" item at the top of the menu and a banner in the panel.
+//! restart" item at the top of the menu and a banner in the panel. "Check for
+//! updates now" opens the panel, whose banner shows the outcome.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, SystemTime};
@@ -13,6 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
 
 use crate::app::{App, BalloonAction, WM_APP_UPDATE};
+use crate::gfx::glyph;
 
 /// The update timer first fires this long after start, then every `TICK_MS`.
 pub const FIRST_TICK_MS: u32 = 60_000;
@@ -41,19 +43,33 @@ pub enum Event {
 
 /// The panel's update banner.
 pub struct Banner {
+    pub icon: &'static str,
     pub text: String,
+    /// A second, smaller line.
+    pub detail: Option<String>,
     pub button: Option<&'static str>,
     pub error: bool,
+}
+
+/// The outcome of a check from the menu, shown in the panel until it closes:
+/// Windows can hide the notification (Do not disturb, notification settings).
+#[derive(Clone)]
+enum Note {
+    UpToDate,
+    CheckFailed(String),
 }
 
 #[derive(Default)]
 pub struct Updater {
     phase: Cell<Phase>,
+    /// The running check was started from the menu.
+    manual: Cell<bool>,
     /// The latest release, when it is newer than this build.
     available: RefCell<Option<Release>>,
     last_check: Cell<Option<SystemTime>>,
     notified: Cell<Option<Version>>,
     failed: Cell<bool>,
+    note: RefCell<Option<Note>>,
 }
 
 impl Updater {
@@ -81,12 +97,17 @@ impl Updater {
         }
     }
 
-    /// Looks for a new release in the background. A manual check always reports back.
+    /// Looks for a new release in the background. A manual check always reports
+    /// back: in the panel, or with a notification when the panel is closed.
     pub fn check(&self, app: &App, manual: bool) {
         if self.busy() {
             return;
         }
         self.phase.set(Phase::Checking);
+        self.manual.set(manual);
+        if manual {
+            *self.note.borrow_mut() = None;
+        }
         let hwnd = app.hwnd.0 as isize;
         std::thread::spawn(move || {
             let result = update::latest().map_err(|e| e.to_string());
@@ -159,12 +180,15 @@ impl Updater {
                     log!("update check: up to date ({current}; latest release {v})");
                     *self.available.borrow_mut() = None;
                     if manual {
-                        app.notify(
-                            "tizenctl is up to date",
-                            &format!("You have the latest version, {current}."),
-                            false,
-                            BalloonAction::None,
-                        );
+                        *self.note.borrow_mut() = Some(Note::UpToDate);
+                        if !app.flyout.is_visible() {
+                            app.notify(
+                                "tizenctl is up to date",
+                                &format!("You have the latest version, {current}."),
+                                false,
+                                BalloonAction::None,
+                            );
+                        }
                     }
                 }
             }
@@ -173,7 +197,10 @@ impl Updater {
                 self.phase.set(Phase::Idle);
                 log!("update check failed: {e}");
                 if manual {
-                    app.notify("Couldn't check for updates", &e, true, BalloonAction::None);
+                    *self.note.borrow_mut() = Some(Note::CheckFailed(e.clone()));
+                    if !app.flyout.is_visible() {
+                        app.notify("Couldn't check for updates", &e, true, BalloonAction::None);
+                    }
                 }
             }
             Event::Progress(p) => {
@@ -234,20 +261,51 @@ impl Updater {
         }
     }
 
+    /// The panel closed: forget the outcome of a manual check.
+    pub fn dismiss(&self) {
+        *self.note.borrow_mut() = None;
+    }
+
     pub fn banner(&self) -> Option<Banner> {
-        let banner = |text: String, button, error| Some(Banner { text, button, error });
+        let banner = |icon, text: String, detail, button, error| Some(Banner { icon, text, detail, button, error });
         match self.phase.get() {
-            Phase::Downloading(p) => banner(format!("Downloading the update… {p}%"), None, false),
-            Phase::Installing => banner("Installing the update…".into(), None, false),
-            Phase::Idle | Phase::Checking => {
-                let v = self.available()?;
-                if self.failed.get() {
-                    banner(format!("Updating to {v} failed"), Some("Try again"), true)
-                } else {
-                    banner(format!("tizenctl {v} is available"), Some("Update and restart"), false)
-                }
+            Phase::Downloading(p) => {
+                banner(glyph::DOWNLOAD, format!("Downloading the update… {p}%"), None, None, false)
             }
+            Phase::Installing => banner(glyph::DOWNLOAD, "Installing the update…".into(), None, None, false),
+            Phase::Checking if self.manual.get() => {
+                banner(glyph::SYNC, "Checking for updates…".into(), None, None, false)
+            }
+            Phase::Idle | Phase::Checking => match (self.available(), self.note.borrow().clone()) {
+                (Some(v), _) if self.failed.get() => {
+                    banner(glyph::ERROR, format!("Updating to {v} failed"), None, Some("Try again"), true)
+                }
+                (Some(v), _) => banner(
+                    glyph::DOWNLOAD,
+                    format!("tizenctl {v} is available"),
+                    None,
+                    Some("Update and restart"),
+                    false,
+                ),
+                (None, Some(Note::UpToDate)) => {
+                    banner(glyph::CHECK, format!("tizenctl {} is up to date", Version::current()), None, None, false)
+                }
+                (None, Some(Note::CheckFailed(e))) => {
+                    banner(glyph::ERROR, "Couldn't check for updates".into(), Some(e), Some("Try again"), true)
+                }
+                (None, None) => None,
+            },
         }
+    }
+
+    /// The banner's button: install the new release, or check again.
+    pub fn on_banner_click(&self, app: &App) {
+        if self.available().is_some() {
+            self.start(app);
+        } else {
+            self.check(app, true);
+        }
+        app.flyout.refit();
     }
 
     /// The first line of the Updates menu.

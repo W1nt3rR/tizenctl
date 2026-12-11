@@ -149,6 +149,9 @@ impl Flyout {
         }
         self.hidden_at.set(Some(Instant::now()));
         self.drag.set(None);
+        if let Some(app) = app() {
+            app.updater.dismiss();
+        }
         unsafe {
             let _ = ReleaseCapture();
             let _ = ShowWindow(self.hwnd(), SW_HIDE);
@@ -480,19 +483,24 @@ impl Flyout {
             }
         }
 
-        // Update banner
+        // Update banner: icon, text and an optional button on the first row, an
+        // optional detail line under it.
         if let Some(b) = app.updater.banner() {
-            let r = Rect::new(PAD, y, inner, 44.0);
-            let button = b.button.map(|label| (label, Rect::new(r.right() - 8.0 - 132.0, y + 7.0, 132.0, 30.0)));
-            let text_w = inner - 24.0 - button.map_or(0.0, |(_, br)| br.w + 8.0);
+            let r = Rect::new(PAD, y, inner, if b.detail.is_some() { 60.0 } else { 44.0 });
+            let button = b.button.map(|label| {
+                let bw = if label.len() > 10 { 132.0 } else { 92.0 };
+                (label, Rect::new(r.right() - 7.0 - bw, y + 7.0, bw, 30.0))
+            });
+            let tx = PAD + 38.0;
+            let text_w = r.right() - 12.0 - tx - button.map_or(0.0, |(_, br)| br.w + 8.0);
+            let tone = if b.error { t.danger } else { t.accent };
             draw(&|p| {
-                p.fill(r, 8.0, with_alpha(if b.error { t.danger } else { t.accent }, 0.14));
-                p.text(
-                    &b.text,
-                    Rect::new(PAD + 12.0, y, text_w, r.h),
-                    &g.small,
-                    if b.error { t.danger } else { t.text },
-                );
+                p.fill(r, 8.0, with_alpha(tone, 0.14));
+                p.text(b.icon, Rect::new(PAD + 10.0, y + 7.0, 24.0, 30.0), &g.icon_small, tone);
+                p.text(&b.text, Rect::new(tx, y + 7.0, text_w, 30.0), &g.small, t.text);
+                if let Some(d) = &b.detail {
+                    p.text(d, Rect::new(tx, y + 36.0, r.right() - 12.0 - tx, 18.0), &g.small, t.text2);
+                }
                 if let Some((label, br)) = button {
                     p.fill(br, 6.0, t.accent);
                     p.text(label, br, &g.small_center, t.on_accent);
@@ -582,7 +590,7 @@ impl Flyout {
                 self.hide();
                 app.setup();
             }
-            Hit::Update => app.updater.start(app),
+            Hit::Update => app.updater.on_banner_click(app),
         }
         self.invalidate();
     }

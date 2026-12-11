@@ -1167,7 +1167,11 @@ impl App {
                 self.updater.start(self);
                 self.flyout.show();
             }
-            MenuAction::CheckUpdates => self.updater.check(self, true),
+            MenuAction::CheckUpdates => {
+                // The panel shows the outcome; Windows may hide the notification.
+                self.updater.check(self, true);
+                self.flyout.show();
+            }
             MenuAction::ToggleCheckUpdates => {
                 let on = !self.cfg.borrow().general.check_updates;
                 self.update_config(|c| c.general.check_updates = on);
