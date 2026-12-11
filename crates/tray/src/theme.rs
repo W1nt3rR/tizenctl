@@ -78,7 +78,12 @@ impl Theme {
         let palette = accent_palette();
         let pick = |i: usize, fallback: u32| {
             palette
-                .map(|p| D2D1_COLOR_F { r: p[i * 4] as f32 / 255.0, g: p[i * 4 + 1] as f32 / 255.0, b: p[i * 4 + 2] as f32 / 255.0, a: 1.0 })
+                .map(|p| D2D1_COLOR_F {
+                    r: p[i * 4] as f32 / 255.0,
+                    g: p[i * 4 + 1] as f32 / 255.0,
+                    b: p[i * 4 + 2] as f32 / 255.0,
+                    a: 1.0,
+                })
                 .unwrap_or_else(|| rgb(fallback))
         };
         if dark {

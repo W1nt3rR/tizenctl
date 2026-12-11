@@ -708,9 +708,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tizen-levels",
  "toml",
  "windows",
 ]
+
+[[package]]
+name = "tizen-levels"
+version = "0.1.1"
 
 [[package]]
 name = "tizenctl"

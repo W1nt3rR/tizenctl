@@ -1,7 +1,9 @@
 //! The tray icon: a sun drawn in code (no resource compiler needed), white on
 //! dark taskbars and black on light ones, at the exact size Windows asks for.
 
-use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
 /// Coverage (0..1) of the sun shape at a point, in a unit square.

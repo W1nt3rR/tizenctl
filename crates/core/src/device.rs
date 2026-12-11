@@ -284,10 +284,34 @@ mod tests {
 pub mod candidates {
     /// Names from Samsung's OCF picture-mode list plus the PC/Game variants seen on monitors.
     pub const PICTURE_MODES: &[&str] = &[
-        "GamePC", "Game", "Standard", "StandardPC", "Dynamic", "DynamicPC", "Movie", "MoviePC",
-        "FilmmakerMode", "FilmmakerModePC", "Eco", "EcoPC", "Natural", "NaturalPC", "Entertainment",
-        "EntertainmentPC", "Relax", "RelaxPC", "Intelligent", "Graphic", "GraphicPC", "Custom", "sRGB",
-        "Cinema", "FPS", "RTS", "RPG", "AOS",
+        "GamePC",
+        "Game",
+        "Standard",
+        "StandardPC",
+        "Dynamic",
+        "DynamicPC",
+        "Movie",
+        "MoviePC",
+        "FilmmakerMode",
+        "FilmmakerModePC",
+        "Eco",
+        "EcoPC",
+        "Natural",
+        "NaturalPC",
+        "Entertainment",
+        "EntertainmentPC",
+        "Relax",
+        "RelaxPC",
+        "Intelligent",
+        "Graphic",
+        "GraphicPC",
+        "Custom",
+        "sRGB",
+        "Cinema",
+        "FPS",
+        "RTS",
+        "RPG",
+        "AOS",
     ];
     pub const INPUTS: &[&str] = &["HDMI1", "HDMI2", "HDMI3", "DISPLAY PORT", "DisplayPort", "USB-C", "TV"];
 }

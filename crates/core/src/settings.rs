@@ -90,7 +90,13 @@ impl Setting {
 
     pub fn clamp(self, v: i64) -> i64 {
         let (lo, hi) = self.range();
-        v.clamp(lo, hi)
+        tizen_levels::clamp(v, lo, hi)
+    }
+
+    /// `v` moved by `delta` and kept in range, for any `v` and `delta`.
+    pub fn step(self, v: i64, delta: i64) -> i64 {
+        let (lo, hi) = self.range();
+        tizen_levels::step(v, delta, lo, hi)
     }
 
     /// Field name inside `getVideoStates` / `getTVStates` for bulk reads.
@@ -164,7 +170,7 @@ impl Target {
     pub fn resolve(self, setting: Setting, current: Option<i64>) -> Option<i64> {
         match self {
             Target::Abs(v) => Some(setting.clamp(v)),
-            Target::Rel(d) => current.map(|c| setting.clamp(c + d)),
+            Target::Rel(d) => current.map(|c| setting.step(c, d)),
         }
     }
 
@@ -172,8 +178,8 @@ impl Target {
     pub fn merge(self, newer: Target) -> Target {
         match (self, newer) {
             (_, Target::Abs(v)) => Target::Abs(v),
-            (Target::Abs(v), Target::Rel(d)) => Target::Abs(v + d),
-            (Target::Rel(a), Target::Rel(b)) => Target::Rel(a + b),
+            (Target::Abs(v), Target::Rel(d)) => Target::Abs(tizen_levels::add(v, d)),
+            (Target::Rel(a), Target::Rel(b)) => Target::Rel(tizen_levels::add(a, b)),
         }
     }
 }
@@ -207,6 +213,16 @@ mod tests {
         assert_eq!(Target::Rel(-5).resolve(Setting::Backlight, Some(2)), Some(0));
         assert_eq!(Target::Rel(1).resolve(Setting::Backlight, None), None);
         assert_eq!(Target::Abs(99).resolve(Setting::Sharpness, None), Some(20));
+    }
+
+    #[test]
+    fn huge_steps_saturate_instead_of_wrapping() {
+        // `tizenctl b +9223372036854775807` used to wrap to a negative value in
+        // release builds and set the backlight to 0.
+        assert_eq!(Target::Rel(i64::MAX).resolve(Setting::Backlight, Some(50)), Some(50));
+        assert_eq!(Target::Rel(i64::MIN).resolve(Setting::Tint, Some(-15)), Some(-15));
+        assert_eq!(Target::Rel(i64::MAX).merge(Target::Rel(1)), Target::Rel(i64::MAX));
+        assert_eq!(Target::Abs(i64::MIN).merge(Target::Rel(-1)), Target::Abs(i64::MIN));
     }
 
     #[test]

@@ -33,8 +33,9 @@ pub fn build_request(method: &str, token: Option<&str>, params: &Map<String, Val
 /// Errors arrive either enveloped (`{"jsonrpc":..,"error":{code,message}}`) or, on 2024
 /// firmware for a bad or missing token, as a bare `{"code":-32700,"message":"Parse error"}`.
 pub fn parse_response(method: &str, body: &[u8]) -> Result<Value> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| Error::Protocol(format!("{e}: {}", String::from_utf8_lossy(body).chars().take(200).collect::<String>())))?;
+    let v: Value = serde_json::from_slice(body).map_err(|e| {
+        Error::Protocol(format!("{e}: {}", String::from_utf8_lossy(body).chars().take(200).collect::<String>()))
+    })?;
     let obj = v.as_object().ok_or_else(|| Error::Protocol("response is not an object".into()))?;
 
     if let Some(result) = obj.get("result") {
@@ -67,7 +68,9 @@ fn map_error(method: &str, code: i64, message: String, flat: bool) -> Error {
 
 fn refusal_hint(method: &str) -> &'static str {
     match method {
-        "backlightControl" => " - value out of range, or Energy Saving Solution / HDR / the picture mode is locking brightness",
+        "backlightControl" => {
+            " - value out of range, or Energy Saving Solution / HDR / the picture mode is locking brightness"
+        }
         "contrastControl" | "sharpnessControl" | "colorControl" | "tintControl" | "brightnessControl" => {
             " - value out of range, or the current picture mode locks this setting"
         }
@@ -107,7 +110,10 @@ mod tests {
     fn envelope_with_token() {
         let body = build_request("backlightControl", Some("T"), &params(&[("backlight", json!(30))]));
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v, json!({"jsonrpc":"2.0","id":1,"method":"backlightControl","params":{"AccessToken":"T","backlight":30}}));
+        assert_eq!(
+            v,
+            json!({"jsonrpc":"2.0","id":1,"method":"backlightControl","params":{"AccessToken":"T","backlight":30}})
+        );
     }
 
     #[test]
@@ -145,17 +151,24 @@ mod tests {
 
     #[test]
     fn enveloped_parse_error_is_not_auth() {
-        let e = parse_response("m", br#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}"#).unwrap_err();
+        let e =
+            parse_response("m", br#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}"#).unwrap_err();
         assert!(matches!(e, Error::Rpc { code: -32700, .. }));
     }
 
     #[test]
     fn refused_and_unsupported() {
-        let e = parse_response("backlightControl", br#"{"jsonrpc":"2.0","id":"1","error":{"code":-32002,"message":"Server error","data":"Failed"}}"#).unwrap_err();
+        let e = parse_response(
+            "backlightControl",
+            br#"{"jsonrpc":"2.0","id":"1","error":{"code":-32002,"message":"Server error","data":"Failed"}}"#,
+        )
+        .unwrap_err();
         assert!(matches!(e, Error::Refused { code: -32002, .. }));
-        let e = parse_response("x", br#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"}}"#).unwrap_err();
+        let e = parse_response("x", br#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"}}"#)
+            .unwrap_err();
         assert!(matches!(e, Error::NotSupported { .. }));
-        let e = parse_response("x", br#"{"jsonrpc":"2.0","error":{"code":-32010,"message":"Unauthorized access"}}"#).unwrap_err();
+        let e = parse_response("x", br#"{"jsonrpc":"2.0","error":{"code":-32010,"message":"Unauthorized access"}}"#)
+            .unwrap_err();
         assert!(matches!(e, Error::Unauthorized));
     }
 

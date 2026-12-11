@@ -107,7 +107,11 @@ impl Monitor {
 
     /// The configured port, or the IP Control default when it is unset (0).
     pub fn effective_port(&self) -> u16 {
-        if self.port == 0 { DEFAULT_PORT } else { self.port }
+        if self.port == 0 {
+            DEFAULT_PORT
+        } else {
+            self.port
+        }
     }
 
     pub fn device(&self) -> Result<Device> {
@@ -123,7 +127,10 @@ impl Monitor {
             return Ok(None);
         }
         parse_fingerprint(&self.cert_sha256).map(Some).ok_or_else(|| {
-            format!("monitor {:?}: cert_sha256 is not a SHA-256 fingerprint (64 hex digits); fix it or pair again", self.name)
+            format!(
+                "monitor {:?}: cert_sha256 is not a SHA-256 fingerprint (64 hex digits); fix it or pair again",
+                self.name
+            )
         })
     }
 

@@ -1,0 +1,61 @@
+name: Verify
+
+# Formal verification of crates/levels with Google's Anneal
+# (https://github.com/google/anneal), which only runs on x86-64 Linux.
+# Runs when the verified crate, its proofs or this workflow change.
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/levels/**", ".github/workflows/verify.yml"]
+  pull_request:
+    paths: ["crates/levels/**", ".github/workflows/verify.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Anneal is alpha and its Lean API changes between releases: bump on purpose.
+  ANNEAL_VERSION: 0.2.0-alpha.18
+  CARGO_TERM_COLOR: always
+
+jobs:
+  anneal:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sandbox
+        # Anneal runs Lean inside bubblewrap. Ubuntu 24.04 blocks the
+        # unprivileged user namespaces that needs; the runner is throwaway.
+        run: |
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / true
+
+      - name: Cache cargo-anneal
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-anneal
+          key: cargo-anneal-${{ env.ANNEAL_VERSION }}
+
+      - name: Install Anneal
+        run: |
+          command -v cargo-anneal >/dev/null || cargo install --locked "cargo-anneal@$ANNEAL_VERSION"
+          cargo anneal --version
+          cargo anneal setup < /dev/null
+
+      - name: Verify
+        working-directory: crates/levels/verify
+        run: |
+          cargo anneal verify --request request.json --receipt-out "$RUNNER_TEMP/receipt.json"
+          # Exit 0 also covers tainted runs: insist on a clean whole-crate result.
+          jq -e '.status == "crate_verified" and (.taint_reasons | length == 0)' "$RUNNER_TEMP/receipt.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: anneal-receipt
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: ignore

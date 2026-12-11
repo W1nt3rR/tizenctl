@@ -143,7 +143,7 @@ impl Schedule {
         let before = events[..idx].iter().rev().find(|(t, _)| *t < since).map(|(_, v)| *v);
         if let (true, Some(from)) = (self.fade_minutes > 0 && *now < since.clone() + fade, before) {
             let frac = (now.clone() - since.clone()).num_seconds() as f64 / fade.num_seconds() as f64;
-            target = (from as f64 + (value - from) as f64 * frac.clamp(0.0, 1.0)).round() as i64;
+            target = (from as f64 + (value as f64 - from as f64) * frac.clamp(0.0, 1.0)).round() as i64;
             fading = target != value;
         }
         Some(Plan { value: target, since, next, fading })
@@ -199,13 +199,16 @@ impl Runner {
         out
     }
 
-    pub fn manual_change<Tz: TimeZone>(&mut self, sched: &Schedule, now: &DateTime<Tz>, loc: Option<(f64, f64)>, monitor: &str) {
+    pub fn manual_change<Tz: TimeZone>(
+        &mut self,
+        sched: &Schedule,
+        now: &DateTime<Tz>,
+        loc: Option<(f64, f64)>,
+        monitor: &str,
+    ) {
         let key = monitor.to_ascii_lowercase();
-        let until = sched
-            .plan(now, loc, monitor)
-            .and_then(|p| p.next)
-            .map(|n| n.timestamp())
-            .unwrap_or(now.timestamp() + 3600);
+        let until =
+            sched.plan(now, loc, monitor).and_then(|p| p.next).map(|n| n.timestamp()).unwrap_or(now.timestamp() + 3600);
         self.paused_until.insert(key, until);
     }
 
@@ -268,7 +271,10 @@ mod tests {
         Schedule {
             enabled: true,
             fade_minutes: 0,
-            entries: entries.iter().map(|(a, b)| Entry { at: a.to_string(), backlight: *b, monitors: vec![] }).collect(),
+            entries: entries
+                .iter()
+                .map(|(a, b)| Entry { at: a.to_string(), backlight: *b, monitors: vec![] })
+                .collect(),
         }
     }
 

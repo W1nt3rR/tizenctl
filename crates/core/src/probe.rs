@@ -45,7 +45,9 @@ pub fn read_all(dev: &Device) -> Vec<(&'static str, Result<Value>)> {
 
 /// Errors that mean nothing else will work either, unlike "not supported".
 pub fn is_fatal(e: &Error) -> bool {
-    e.is_offline() || e.needs_pairing() || matches!(e, Error::Busy { .. } | Error::CertMismatch { .. } | Error::Tls { .. })
+    e.is_offline()
+        || e.needs_pairing()
+        || matches!(e, Error::Busy { .. } | Error::CertMismatch { .. } | Error::Tls { .. })
 }
 
 /// The error `discover_*` returns when probing was skipped because it could not be undone.
@@ -84,14 +86,22 @@ pub fn discover_picture_modes(dev: &Device, mut progress: impl FnMut(&str, bool)
 pub fn discover_color_tones(dev: &Device, mut progress: impl FnMut(&str, bool)) -> Result<Vec<String>> {
     let original = dev.get_choice(Choice::ColorTone)?;
     let mut list: Vec<String> = (0..=20).map(|i| i.to_string()).collect();
-    list.extend(["Standard", "Cool", "Cool1", "Cool2", "Warm", "Warm1", "Warm2", "Natural", "Custom"].map(String::from));
+    list.extend(
+        ["Standard", "Cool", "Cool1", "Cool2", "Warm", "Warm1", "Warm2", "Natural", "Custom"].map(String::from),
+    );
     if !list.contains(&original) {
         list.insert(0, original.clone());
     }
     discover(dev, Choice::ColorTone, &original, &list, &mut progress)
 }
 
-fn discover(dev: &Device, c: Choice, original: &str, list: &[String], progress: &mut dyn FnMut(&str, bool)) -> Result<Vec<String>> {
+fn discover(
+    dev: &Device,
+    c: Choice,
+    original: &str,
+    list: &[String],
+    progress: &mut dyn FnMut(&str, bool),
+) -> Result<Vec<String>> {
     // Some values can be read but not written (the G70D reports colour tone
     // "Natural" as "9" and refuses "9" as a setter value). Only probe when the
     // current value can be written back, or we could not undo the probe.

@@ -1,0 +1,3 @@
+# The code uses wide lines; keep short constructs on one line.
+max_width = 120
+use_small_heuristics = "Max"

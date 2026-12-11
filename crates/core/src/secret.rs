@@ -1,6 +1,6 @@
 //! Token protection with Windows DPAPI (tied to the current Windows user).
 
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -14,8 +14,16 @@ pub fn protect(plain: &str) -> Result<String> {
     let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_mut_ptr() };
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe {
-        CryptProtectData(&input, &windows::core::HSTRING::from("tizenctl token"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-            .map_err(|e| Error::Other(format!("DPAPI protect failed: {e}")))?;
+        CryptProtectData(
+            &input,
+            &windows::core::HSTRING::from("tizenctl token"),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out,
+        )
+        .map_err(|e| Error::Other(format!("DPAPI protect failed: {e}")))?;
         let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
         Ok(format!("{PREFIX}{}", hex(&bytes)))

@@ -229,7 +229,10 @@ mod tests {
 
     #[test]
     fn fingerprint_round_trip() {
-        let fp = parse_fingerprint("8E:0C:2F:EB:48:6F:16:5F:25:4A:E6:A0:DB:B0:D7:9B:77:B5:43:A2:D1:BE:3A:9D:15:0A:0C:98:F3:79:3D:17").unwrap();
+        let fp = parse_fingerprint(
+            "8E:0C:2F:EB:48:6F:16:5F:25:4A:E6:A0:DB:B0:D7:9B:77:B5:43:A2:D1:BE:3A:9D:15:0A:0C:98:F3:79:3D:17",
+        )
+        .unwrap();
         assert_eq!(fingerprint_hex(&fp), "8e0c2feb486f165f254ae6a0dbb0d79b77b543a2d1be3a9d150a0c98f3793d17");
         assert_eq!(parse_fingerprint(&fingerprint_hex(&fp)), Some(fp));
         assert_eq!(parse_fingerprint("abc"), None);

@@ -40,7 +40,8 @@ pub enum Sweep {
 }
 
 const SSDP_ADDR: &str = "239.255.255.250:1900";
-const SEARCH_TARGETS: &[&str] = &["urn:samsung.com:device:RemoteControlReceiver:1", "urn:dial-multiscreen-org:service:dial:1"];
+const SEARCH_TARGETS: &[&str] =
+    &["urn:samsung.com:device:RemoteControlReceiver:1", "urn:dial-multiscreen-org:service:dial:1"];
 
 /// Finds monitors.
 pub fn discover(wait: Duration, sweep: Sweep) -> Vec<Found> {
@@ -138,7 +139,8 @@ fn ssdp(wait: Duration) -> Vec<Ipv4Addr> {
     let _ = sock.set_multicast_ttl_v4(2);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
     for st in SEARCH_TARGETS {
-        let msg = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_ADDR}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n");
+        let msg =
+            format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_ADDR}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {st}\r\n\r\n");
         let _ = sock.send_to(msg.as_bytes(), SSDP_ADDR);
     }
     let mut out = BTreeSet::new();

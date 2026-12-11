@@ -23,7 +23,9 @@ pub enum Job {
     RefreshFull,
     SetChoice(Choice, String),
     Mute(bool),
-    PowerOn { wol: bool },
+    PowerOn {
+        wol: bool,
+    },
     PowerOff,
     Reboot,
 }
@@ -139,7 +141,13 @@ fn run(monitor: Monitor, index: usize, generation: u32, hwnd_raw: isize, shared:
     let dev = match monitor.device() {
         Ok(d) => d,
         Err(e) => {
-            post(Event::Error { what: "config".into(), err: e.to_string(), offline: false, unauthorized: e.needs_pairing(), refused: false });
+            post(Event::Error {
+                what: "config".into(),
+                err: e.to_string(),
+                offline: false,
+                unauthorized: e.needs_pairing(),
+                refused: false,
+            });
             return;
         }
     };

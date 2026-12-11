@@ -25,7 +25,7 @@ jobs:
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustc --version
 
@@ -48,6 +48,9 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
           "Building $v"
+
+      - name: Format
+        run: cargo fmt --all -- --check
 
       - name: Test
         run: cargo test --workspace --locked

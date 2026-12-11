@@ -119,7 +119,9 @@ fn read_some<R: Read>(r: &mut R, buf: &mut [u8], host: &str) -> Result<usize> {
         match r.read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted) => return Ok(0),
+            Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted) => {
+                return Ok(0)
+            }
             Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
                 return Err(Error::Timeout { host: host.to_string() })
             }
@@ -134,10 +136,7 @@ fn parse_status(line: &str) -> Result<u16> {
     if !proto.starts_with("HTTP/") {
         return Err(Error::Http(format!("not an HTTP response: {line:?}")));
     }
-    parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| Error::Http(format!("bad status line {line:?}")))
+    parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| Error::Http(format!("bad status line {line:?}")))
 }
 
 fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {

@@ -2,8 +2,8 @@
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 use crate::error::{Error, Result};
@@ -35,9 +35,19 @@ pub fn get() -> Option<String> {
 pub fn enable(command: &str) -> Result<()> {
     let mut key = HKEY::default();
     unsafe {
-        RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None)
-            .ok()
-            .map_err(|e| Error::Other(format!("cannot open Run key: {e}")))?;
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(RUN_KEY),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+        .ok()
+        .map_err(|e| Error::Other(format!("cannot open Run key: {e}")))?;
         let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
         let r = RegSetValueExW(key, &HSTRING::from(VALUE_NAME), None, REG_SZ, Some(bytes));

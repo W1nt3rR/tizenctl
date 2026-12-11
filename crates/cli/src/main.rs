@@ -175,11 +175,13 @@ fn run(cli: &Cli) -> R<bool> {
             each(cli, &cfg, |_, d| d.get(Setting::Backlight).map(|v| Out::new(format!("brightness {v}"), json!(v))))
         }
         Cmd::Brightness { value: Some(v) } => set_setting(cli, &cfg, Setting::Backlight, v),
-        Cmd::Up { step } => step_backlight(cli, &cfg, step.unwrap_or(cfg.general.step).abs()),
-        Cmd::Down { step } => step_backlight(cli, &cfg, -step.unwrap_or(cfg.general.step).abs()),
+        Cmd::Up { step } => step_backlight(cli, &cfg, step.unwrap_or(cfg.general.step).saturating_abs()),
+        Cmd::Down { step } => step_backlight(cli, &cfg, -step.unwrap_or(cfg.general.step).saturating_abs()),
         Cmd::Get { setting: Some(s) } => {
             let s = *s;
-            each(cli, &cfg, move |_, d| d.get(s).map(|v| Out::new(format!("{} {v}", s.label().to_lowercase()), json!(v))))
+            each(cli, &cfg, move |_, d| {
+                d.get(s).map(|v| Out::new(format!("{} {v}", s.label().to_lowercase()), json!(v)))
+            })
         }
         Cmd::Get { setting: None } => each(cli, &cfg, |_, d| {
             let all = d.read_all()?;
@@ -341,7 +343,9 @@ fn status(m: &Monitor, d: &Device) -> R<Out> {
     let (all, tv) = d.read_all_with_tv().unwrap_or_default();
     let ess = d.get_choice(Choice::EnergySaving).ok();
     let tone = d.get_choice(Choice::ColorTone).ok();
-    let s = |k: &str| tv.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+    let s = |k: &str| {
+        tv.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default()
+    };
     let mut lines = vec![format!(
         "{} @ {}  power {}  input {}  picture {}",
         if m.model.is_empty() { "monitor" } else { &m.model },
@@ -372,7 +376,8 @@ fn status(m: &Monitor, d: &Device) -> R<Out> {
 
 fn power_cmd(cli: &Cli, cfg: &Config, a: PowerAction) -> R<bool> {
     let wol = cfg.general.wake_on_lan;
-    each(cli, cfg, move |m, d| match a {
+    each(cli, cfg, move |m, d| {
+        match a {
         PowerAction::Status => match d.get_choice(Choice::Power) {
             Ok(p) => Ok(Out::new(p.clone(), json!(p))),
             Err(e) if e.is_offline() => Ok(Out::new("off or unreachable", json!("unreachable"))),
@@ -388,6 +393,7 @@ fn power_cmd(cli: &Cli, cfg: &Config, a: PowerAction) -> R<bool> {
                 "did not come back on the network within 60 s; press its power button (or enable Power On with Mobile in Expert Settings)".into(),
             )),
         },
+    }
     })
 }
 
@@ -541,7 +547,11 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
         let taken: Vec<String> = cfg.monitors.iter().map(|m| m.name.clone()).collect();
         let mut name = prompt("  Name", &discovery::suggest_name(&f.name, &taken));
         loop {
-            let problem = if cfg.monitor(&name).is_some() { Some(format!("{name:?} is taken")) } else { config::check_name(&name).err() };
+            let problem = if cfg.monitor(&name).is_some() {
+                Some(format!("{name:?} is taken"))
+            } else {
+                config::check_name(&name).err()
+            };
             match problem {
                 None => break,
                 Some(p) => name = prompt(&format!("  {p}. Another name"), ""),
@@ -581,7 +591,9 @@ fn pair_one(cfg: &mut Config, name: &str) -> R<bool> {
             // Pairing waited up to a minute: save into the file as it is now, so
             // changes the tray made meanwhile are kept.
             *cfg = Config::update(|c| {
-                let mm = c.monitor_mut(name).ok_or_else(|| Error::Config(format!("{name:?} was removed from the config while pairing")))?;
+                let mm = c
+                    .monitor_mut(name)
+                    .ok_or_else(|| Error::Config(format!("{name:?} was removed from the config while pairing")))?;
                 mm.token = paired.token.clone();
                 mm.cert_sha256 = paired.cert_sha256.clone();
                 if let Some(i) = &info {
@@ -747,7 +759,9 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
             }
             if pm.is_some() || ct.is_some() {
                 *cfg = Config::update(|c| {
-                    let mm = c.monitor_mut(name).ok_or_else(|| Error::Config(format!("{name:?} was removed from the config")))?;
+                    let mm = c
+                        .monitor_mut(name)
+                        .ok_or_else(|| Error::Config(format!("{name:?} was removed from the config")))?;
                     if let Some(pm) = pm {
                         mm.picture_modes = pm;
                     }

@@ -9,15 +9,22 @@ use std::time::{Duration, Instant};
 use tizen_core::probe::display_choice;
 use tizen_core::{Choice, Setting};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{app, cursor_pos, lo_word, App, MonState};
@@ -27,7 +34,8 @@ use crate::worker::Job;
 
 pub const WIDTH: f32 = 360.0;
 const PAD: f32 = 16.0;
-const MORE_SETTINGS: [Setting; 6] = [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint, Setting::Volume];
+const MORE_SETTINGS: [Setting; 6] =
+    [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint, Setting::Volume];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -302,8 +310,18 @@ impl Flyout {
                 if on {
                     p.fill(r, 6.0, with_alpha(t.accent, 0.18));
                 }
-                p.text(glyph::LINK, Rect::new(r.x + 4.0, r.y, 24.0, r.h), &g.icon_small, if on { t.accent } else { t.text2 });
-                p.text(if on { "Linked" } else { "Separate" }, Rect::new(r.x + 28.0, r.y, 70.0, r.h), &g.small, if on { t.text } else { t.text2 });
+                p.text(
+                    glyph::LINK,
+                    Rect::new(r.x + 4.0, r.y, 24.0, r.h),
+                    &g.icon_small,
+                    if on { t.accent } else { t.text2 },
+                );
+                p.text(
+                    if on { "Linked" } else { "Separate" },
+                    Rect::new(r.x + 28.0, r.y, 70.0, r.h),
+                    &g.small,
+                    if on { t.text } else { t.text2 },
+                );
             });
             items.push((r, Hit::Link));
         }
@@ -339,7 +357,15 @@ impl Flyout {
             let track = Rect::new(PAD + 24.0, y, inner - 24.0, 28.0);
             draw(&|p| {
                 p.text(glyph::SUN, Rect::new(PAD - 2.0, y, 24.0, 28.0), &g.icon_small, t.text2);
-                slider(p, &t, track, value, Setting::Backlight.range(), enabled, self.drag.get() == Some(Hit::Slider { mon: i, setting: Setting::Backlight }));
+                slider(
+                    p,
+                    &t,
+                    track,
+                    value,
+                    Setting::Backlight.range(),
+                    enabled,
+                    self.drag.get() == Some(Hit::Slider { mon: i, setting: Setting::Backlight }),
+                );
             });
             if enabled {
                 items.push((track, Hit::Slider { mon: i, setting: Setting::Backlight }));
@@ -349,7 +375,14 @@ impl Flyout {
                 draw(&|p| p.text(err, Rect::new(PAD, y, inner, 18.0), &g.small, t.danger));
                 y += 20.0;
             } else if m.energy_saving.as_deref() == Some("On") {
-                draw(&|p| p.text("Energy Saving Solution is on: brightness is locked", Rect::new(PAD, y, inner, 18.0), &g.small, t.danger));
+                draw(&|p| {
+                    p.text(
+                        "Energy Saving Solution is on: brightness is locked",
+                        Rect::new(PAD, y, inner, 18.0),
+                        &g.small,
+                        t.danger,
+                    )
+                });
                 y += 20.0;
             }
             y += 6.0;
@@ -362,7 +395,12 @@ impl Flyout {
             let r = Rect::new(PAD - 6.0, y, inner + 12.0, 30.0);
             draw(&|p| {
                 p.text("More settings", Rect::new(PAD, y, 200.0, 30.0), &g.text, t.text2);
-                p.text(if expanded { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN }, Rect::new(w - PAD - 24.0, y, 24.0, 30.0), &g.icon_small, t.text2);
+                p.text(
+                    if expanded { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN },
+                    Rect::new(w - PAD - 24.0, y, 24.0, 30.0),
+                    &g.icon_small,
+                    t.text2,
+                );
             });
             items.push((r, Hit::More));
             y += 34.0;
@@ -390,11 +428,26 @@ impl Flyout {
                     let enabled = m.usable() && v.is_some();
                     draw(&|p| {
                         p.text(s.label(), Rect::new(PAD, y, 200.0, 20.0), &g.small, t.text2);
-                        p.text(&v.map(|v| v.to_string()).unwrap_or_default(), Rect::new(w - PAD - 60.0, y, 60.0, 20.0), &g.small_right, t.text);
+                        p.text(
+                            &v.map(|v| v.to_string()).unwrap_or_default(),
+                            Rect::new(w - PAD - 60.0, y, 60.0, 20.0),
+                            &g.small_right,
+                            t.text,
+                        );
                     });
                     y += 20.0;
                     let track = Rect::new(PAD, y, inner, 28.0);
-                    draw(&|p| slider(p, &t, track, v, s.range(), enabled, self.drag.get() == Some(Hit::Slider { mon: tab, setting: s })));
+                    draw(&|p| {
+                        slider(
+                            p,
+                            &t,
+                            track,
+                            v,
+                            s.range(),
+                            enabled,
+                            self.drag.get() == Some(Hit::Slider { mon: tab, setting: s }),
+                        )
+                    });
                     if enabled {
                         items.push((track, Hit::Slider { mon: tab, setting: s }));
                     }
@@ -404,8 +457,18 @@ impl Flyout {
                 let r = Rect::new(PAD, y, 112.0, 30.0);
                 draw(&|p| {
                     p.fill(r, 6.0, t.hover);
-                    p.text(if muted { glyph::MUTE } else { glyph::VOLUME }, Rect::new(r.x + 4.0, r.y, 26.0, r.h), &g.icon_small, t.text);
-                    p.text(if muted { "Muted" } else { "Sound on" }, Rect::new(r.x + 30.0, r.y, 80.0, r.h), &g.small, t.text);
+                    p.text(
+                        if muted { glyph::MUTE } else { glyph::VOLUME },
+                        Rect::new(r.x + 4.0, r.y, 26.0, r.h),
+                        &g.icon_small,
+                        t.text,
+                    );
+                    p.text(
+                        if muted { "Muted" } else { "Sound on" },
+                        Rect::new(r.x + 30.0, r.y, 80.0, r.h),
+                        &g.small,
+                        t.text,
+                    );
                 });
                 if m.usable() {
                     items.push((r, Hit::Mute(tab)));
@@ -423,7 +486,8 @@ impl Flyout {
         let (status, color) = match problem {
             Some(pr) => (format!("Hotkey problem: {pr}"), t.danger),
             None => (
-                app.schedule_status().unwrap_or_else(|| format!("Hotkeys: {} / {}", cfg.general.hotkey_up, cfg.general.hotkey_down)),
+                app.schedule_status()
+                    .unwrap_or_else(|| format!("Hotkeys: {} / {}", cfg.general.hotkey_up, cfg.general.hotkey_down)),
                 t.text2,
             ),
         };
@@ -542,7 +606,7 @@ impl Flyout {
 
     fn on_key(&self, vk: u16) {
         let Some(app) = app() else { return };
-        let step = app.cfg.borrow().general.step.max(1);
+        let step = app.cfg.borrow().general.step.saturating_abs().max(1);
         match vk {
             v if v == VK_ESCAPE.0 => self.hide(),
             v if v == VK_UP.0 || v == VK_RIGHT.0 => app.adjust_all(Setting::Backlight, 1),

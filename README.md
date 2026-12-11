@@ -229,10 +229,41 @@ The binaries are in `target\release\`: `tizenctl.exe` and `tizenctl-tray.exe`.
 
 Layout:
 
+- `crates/levels`: the step and clamp arithmetic for setting values, formally verified
+  (see below).
 - `crates/core`: protocol, config, discovery and schedule (the library).
 - `crates/cli`: the command-line tool.
 - `crates/tray`: the tray app (pure Win32 + Direct2D, no GUI framework).
 - `installer/tizenctl.iss`: the Inno Setup installer script.
+
+### Formal verification
+
+`crates/levels` computes every brightness step: `add` (saturating), `clamp` and `step`.
+It is proven correct with [Anneal](https://github.com/google/anneal), Google's verifier
+for Rust built on Lean 4. For every possible `i64` input:
+
+- none of the three functions panics, hits undefined behaviour or loops;
+- `add` returns `a + b` limited to the `i64` range;
+- `clamp v lo hi` returns `v` limited to `lo..=hi` (when `lo <= hi`);
+- `step c d lo hi` returns the exact sum `c + d` limited to `lo..=hi`, so a huge step
+  can never wrap around (`tizenctl b +9223372036854775807` once set the backlight to 0).
+
+The specification is [crates/levels/verify/Spec.lean](crates/levels/verify/Spec.lean) and
+the proof is [crates/levels/verify/Proof.lean](crates/levels/verify/Proof.lean). Anneal is
+alpha software that runs only on x86-64 Linux, so on Windows use WSL:
+
+```text
+cargo install --locked cargo-anneal@0.2.0-alpha.18
+cargo anneal setup
+cd crates/levels/verify
+cargo anneal verify --request request.json
+```
+
+A passing run prints `crate_verified`. The proof covers the code as Anneal captures it
+(unoptimised MIR, no overflow checks, on Linux). The arithmetic is plain `i64`, so it means
+the same on Windows. The [Verify workflow](.github/workflows/verify.yml) re-checks the proof
+whenever `crates/levels` changes. Keep that crate free of dependencies: Anneal does not
+accept crates that have them.
 
 ### Releases
 

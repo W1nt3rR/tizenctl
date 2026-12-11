@@ -1,0 +1,158 @@
+# AGENTS.md
+
+Guide for coding agents (and people) working on **tizenctl**. It controls the real
+backlight and picture settings of Samsung Tizen smart monitors (Odyssey G70D) from Windows,
+using Samsung's local "IP Control" JSON-RPC API. Monitors like these ignore DDC/CI.
+User-facing docs are in [README.md](README.md); this file holds the rules and the map.
+
+## Commands
+
+```text
+cargo fmt --all                        # format (CI fails on unformatted code)
+cargo test --workspace                 # unit tests (no network)
+cargo clippy --workspace --all-targets # must stay warning-free
+cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-tray.exe
+```
+
+- **Live tests** talk to the real monitors in the user's config: they change the backlight
+  and then restore it. Only run them when asked:
+  `TIZENCTL_LIVE=1 cargo test -p tizen-core --test live -- --ignored`.
+- **Scratch config:** `TIZENCTL_CONFIG=<path>` points the CLI at a throwaway config file.
+  Use it to test failure paths instead of touching `%APPDATA%\tizenctl\config.toml`.
+- **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
+  sets 120-column lines with `use_small_heuristics = "Max"`. CI runs
+  `cargo fmt --all -- --check`.
+- **Windows only:** everything targets Windows (MSVC). If you use a new Win32 API, add its
+  `windows` crate feature in [crates/core/Cargo.toml](crates/core/Cargo.toml) or
+  [crates/tray/Cargo.toml](crates/tray/Cargo.toml).
+
+## Map
+
+| Path | What it is |
+|---|---|
+| [crates/levels](crates/levels/src/lib.rs) | `add`/`clamp`/`step` arithmetic for setting values. No dependencies, formally verified (see below). |
+| [crates/core](crates/core/src/lib.rs) | Library `tizen_core`, used by both executables. |
+| [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input… |
+| [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: pure Win32 + Direct2D, no GUI framework. |
+| [installer/tizenctl.iss](installer/tizenctl.iss) | Inno Setup installer script. |
+| [.github/workflows/build.yml](.github/workflows/build.yml) | Windows test/build, and the release on `v*` tags. |
+| [.github/workflows/verify.yml](.github/workflows/verify.yml) | Anneal proof check (Linux) when `crates/levels` changes. |
+
+`crates/core/src`:
+
+- `transport.rs`: TLS to port 1516 with a SHA-256 certificate pin. It maps socket errors to
+  `Timeout`/`Unreachable`/`Tls`.
+- `http.rs`: hand-written HTTP/1.1, generic over a stream so it can be tested without TLS.
+- `rpc.rs`: the JSON-RPC envelope and mapping of error codes.
+- `device.rs`: the typed API for one monitor. It handles locking, the retry policy
+  (`is_repeatable`), pairing and `read_all`.
+- `settings.rs`: `Setting` (measured ranges, method names) and `Target` (parsing `30`,
+  `60%`, `+3`).
+- `config.rs`: TOML config, `Config::update` (load-modify-save under a lock), name rules and
+  host updates.
+- `secret.rs`: DPAPI for tokens.
+- `lock.rs`: named mutexes, `NamedLock::device`/`config` and `PairingMarker`.
+- `discovery.rs`: SSDP, an optional /24 sweep, and `:8001/api/v2` identification.
+- `power.rs`, `wol.rs`: power-on from standby, and wake-on-LAN.
+- `schedule.rs`: time-of-day and sunrise/sunset schedule with fades. Pure logic, plus the
+  `Runner`.
+- `probe.rs`: capability checks. `pending.rs`: latest-wins coalescing of requests.
+- `autostart.rs`: the HKCU Run key.
+
+`crates/tray/src`:
+
+- `app.rs`: state, the hidden window, the message loop, power events and rediscovery.
+- `worker.rs`: one thread per monitor.
+- `flyout.rs`: the slider panel.
+- `osd.rs`: the hotkey indicator.
+- `gfx.rs`, `theme.rs`, `icon.rs`: drawing.
+- `hotkeys.rs`, `log.rs`: hotkey parsing and the log (`%APPDATA%\tizenctl\tray.log`).
+
+## Hard rules
+
+- **No personal data in the repo.** Real MACs, device IDs/UUIDs, LAN IPs, locations or
+  coordinates were scrubbed from history once. Use placeholders such as `192.0.2.10` (the
+  documentation IP range).
+- **Tokens never leave `%APPDATA%\tizenctl\config.toml`**, where they are DPAPI-encrypted.
+  Never print, log or commit one.
+- **Hardware safety:**
+  - Ask before power or input-switching tests, because they blank a screen.
+  - Only probe picture mode or colour tone when the original value can be restored, and
+    restore it.
+  - Never re-pair a monitor unless its token was rejected. Each monitor has one token slot,
+    and pairing again signs other tools out.
+- **Don't stop or replace the user's installed tray app**
+  (`C:\Program Files\tizenctl\tizenctl-tray.exe`) without asking. The tray is
+  single-instance, so a dev build can't run alongside it.
+- **Git:** commit or push only when asked. Releases are tag-driven (see Releases).
+
+## Invariants to keep
+
+Protocol facts, measured on the G70D:
+
+- JSON-RPC 2.0 over HTTPS on port 1516, TLS 1.2 only.
+- Always send a JSON object (an array once crashed the service).
+- A setter without its value field is the getter.
+- The monitor resets overlapping connections, so there is one connection per call and calls
+  never overlap. The per-host `NamedLock::device` serialises the CLI and the tray.
+- While pairing is open (up to 75 s for the Allow prompt), a `PairingMarker` exists and
+  every other call returns `Error::Busy` at once.
+- Retry only repeatable calls. `remoteKeyControl` and `powerControl` setters are toggles or
+  actions and must never be re-sent (`device.rs` `is_repeatable`).
+- Backlight is 0–50 and is stored per picture mode, so re-read it instead of caching.
+- `powerOn` is refused in network standby. The remote power key wakes the monitor but
+  toggles, so check the state first.
+- Port 1516 goes silent when the monitor is off.
+- Energy Saving Solution, HDR and some picture modes make writes fail with `-32002`. Name the
+  likely cause instead of failing silently.
+
+Code rules:
+
+- **Config writes go through `Config::update`.** It takes the config lock, reloads, edits,
+  validates and saves, so the CLI and the tray don't overwrite each other. Never overwrite a
+  config file that doesn't parse.
+- **Matching found monitors:** by device ID first, by host only when one side has no ID
+  (`Config::find_found`).
+- **Monitor names** follow `config::check_name`: letters, digits, space, `-` and `_`; at most
+  32 characters; `all` is reserved.
+- **Step arithmetic goes through `Setting::step` / `tizen_levels`.** Values come from the
+  command line, the config file and the monitor, so never assume they are small. Plain `+`
+  wraps in release builds; use saturating operations.
+- **Tray power events:**
+  - `PBT_APMRESUMEAUTOMATIC` fires on every resume: refresh only.
+  - `PBT_APMRESUMESUSPEND` means a user woke the PC: only then power the monitors on.
+
+## Formally verified crate (`crates/levels`)
+
+The crate is proven with Google's [Anneal](https://github.com/google/anneal) (alpha, Lean 4,
+x86-64 Linux only). The spec is [Spec.lean](crates/levels/verify/Spec.lean), the proof is
+[Proof.lean](crates/levels/verify/Proof.lean), and
+[request.json](crates/levels/verify/request.json) is the request. Rules:
+
+- **Allowed Rust.** The crate takes no dependencies (Anneal refuses them) and stays in
+  Anneal's Profile v1 subset:
+  - allowed: integer, `bool` and `char` arithmetic and comparisons, `if`/`else`, and calls
+    between this crate's own functions;
+  - not allowed: structs, references, slices, floats, generics, closures, or `std` calls
+    such as `saturating_add`.
+- **Any change to `src/lib.rs` breaks the proof.** `Proof.lean` writes out each function's
+  symbolic path tree and checks it by `rfl`. After changing the Rust, update the trees and
+  proofs, then re-run verification. `#[cfg(test)]` code is not captured.
+- **Don't weaken `Spec.lean` to make a proof pass.** A spec change needs the user's
+  agreement.
+- **Proof modules** use `module` + `prelude` + targeted `Init.*` imports, because
+  `import Init` is rejected. `omega` (`Init.Omega`) does the integer reasoning.
+- **Pinned version:** `cargo-anneal 0.2.0-alpha.18`, in both `verify.yml` and the README.
+  Bump it on purpose; the Lean API changes between alphas.
+- **How to run it:**
+  - Run `cargo anneal verify --request request.json` from `crates/levels/verify` on Linux
+    or WSL, about 40 s.
+  - A pass prints `[OK] CRATE VERIFIED`.
+  - `--fast-check` is quicker while iterating but never counts as a pass.
+
+## Releases
+
+- The version lives only in `[workspace.package]` in [Cargo.toml](Cargo.toml).
+- Bump it, commit, then push a `vX.Y.Z` tag.
+- `build.yml` refuses a tag that doesn't match the version. It builds the installer, the
+  portable exes, a zip and checksums, and publishes the GitHub release.

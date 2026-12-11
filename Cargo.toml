@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/cli", "crates/tray"]
+members = ["crates/levels", "crates/core", "crates/cli", "crates/tray"]
 
 [workspace.package]
 version = "0.1.1"
@@ -10,6 +10,7 @@ rust-version = "1.87"
 
 [workspace.dependencies]
 tizen-core = { path = "crates/core" }
+tizen-levels = { path = "crates/levels" }
 native-tls = "0.2.18"
 sha2 = "0.11.1"
 serde = { version = "1.0.229", features = ["derive"] }

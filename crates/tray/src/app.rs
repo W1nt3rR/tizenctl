@@ -11,7 +11,9 @@ use tizen_core::schedule::Runner;
 use tizen_core::{autostart, Choice, Setting, Target};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY, POWERBROADCAST_SETTING};
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -202,7 +204,12 @@ impl App {
         if let Some(e) = cfg_error {
             app.notify("Config file has an error", &e, true, BalloonAction::None);
         } else if app.cfg.borrow().monitors.is_empty() {
-            app.notify("No monitors set up yet", "Click here to find and pair your Samsung monitors.", false, BalloonAction::Setup);
+            app.notify(
+                "No monitors set up yet",
+                "Click here to find and pair your Samsung monitors.",
+                false,
+                BalloonAction::Setup,
+            );
         }
         log!("started with {} monitor(s)", app.cfg.borrow().monitors.len());
         app
@@ -455,7 +462,7 @@ impl App {
     }
 
     fn on_hotkey(&self, id: i32) {
-        let step = self.cfg.borrow().general.step.abs().max(1);
+        let step = self.cfg.borrow().general.step.saturating_abs().max(1);
         let delta = if id == HOTKEY_UP { step } else { -step };
         self.adjust_all(Setting::Backlight, delta);
         if self.cfg.borrow().general.show_indicator && !self.flyout.is_visible() {
@@ -486,7 +493,7 @@ impl App {
             // timed out), and a success marks it online again.
             if m.online != Some(false) {
                 if let Some(v) = m.values.get(&s).copied() {
-                    m.values.insert(s, s.clamp(v + delta));
+                    m.values.insert(s, s.step(v, delta));
                 }
             }
         }
@@ -730,7 +737,13 @@ impl App {
         }
         if cfg.general.follow_power == FollowPower::Display {
             self.display_events_seen.set(0);
-            let r = unsafe { RegisterPowerSettingNotification(HANDLE(self.hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) };
+            let r = unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(self.hwnd.0),
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            };
             match r {
                 Ok(h) => self.power_notify.set(Some(h)),
                 Err(e) => log!("display-state notification failed: {e}"),
@@ -799,7 +812,8 @@ impl App {
     // ---------- rediscovery when a monitor's IP changes ----------
 
     fn maybe_rediscover(&self) {
-        let stale = self.mons.borrow().iter().any(|m| m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
+        let stale =
+            self.mons.borrow().iter().any(|m| m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
         let has_duid = self.cfg.borrow().monitors.iter().any(|m| !m.duid.is_empty());
         let recent = self.last_discovery.get().is_some_and(|t| t.elapsed() < self.discovery_interval.get());
         if !stale || !has_duid || recent || self.discovering.get() {
@@ -897,7 +911,12 @@ impl App {
                     let cur = st.input.as_deref().is_some_and(|c| same_name(c, &inp));
                     add(im, &inp, MenuAction::Choose(i, Choice::Input, inp.clone()), cur, usable);
                 }
-                sub(mm, &format!("Input{}", st.input.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()), im, usable);
+                sub(
+                    mm,
+                    &format!("Input{}", st.input.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()),
+                    im,
+                    usable,
+                );
             }
             // Picture mode
             if let Ok(pm) = unsafe { CreatePopupMenu() } {
@@ -914,7 +933,15 @@ impl App {
                 if modes.len() <= 1 {
                     add(pm, "Other modes are locked (Game Mode on?)", MenuAction::Open, false, false);
                 }
-                sub(mm, &format!("Picture mode{}", st.picture_mode.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()), pm, usable);
+                sub(
+                    mm,
+                    &format!(
+                        "Picture mode{}",
+                        st.picture_mode.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()
+                    ),
+                    pm,
+                    usable,
+                );
             }
             // Colour tone
             if let Ok(tm) = unsafe { CreatePopupMenu() } {
@@ -926,7 +953,13 @@ impl App {
                 let cur = st.color_tone.clone();
                 if let Some(c) = &cur {
                     if !tones.contains(c) {
-                        add(tm, &format!("{} (set on the monitor)", display_choice(Choice::ColorTone, c)), MenuAction::Open, true, false);
+                        add(
+                            tm,
+                            &format!("{} (set on the monitor)", display_choice(Choice::ColorTone, c)),
+                            MenuAction::Open,
+                            true,
+                            false,
+                        );
                     }
                 }
                 for t in &tones {
@@ -984,8 +1017,20 @@ impl App {
         if let Ok(fm) = unsafe { CreatePopupMenu() } {
             let f = cfg.general.follow_power;
             add(fm, "Off", MenuAction::Follow(FollowPower::Off), f == FollowPower::Off, true);
-            add(fm, "When the PC sleeps and wakes", MenuAction::Follow(FollowPower::Sleep), f == FollowPower::Sleep, true);
-            add(fm, "Also when Windows turns displays off", MenuAction::Follow(FollowPower::Display), f == FollowPower::Display, true);
+            add(
+                fm,
+                "When the PC sleeps and wakes",
+                MenuAction::Follow(FollowPower::Sleep),
+                f == FollowPower::Sleep,
+                true,
+            );
+            add(
+                fm,
+                "Also when Windows turns displays off",
+                MenuAction::Follow(FollowPower::Display),
+                f == FollowPower::Display,
+                true,
+            );
             sub(menu, "Turn monitors off/on with the PC", fm, true);
         }
         add(menu, "Start with Windows", MenuAction::Autostart, autostart::get().is_some(), true);
@@ -1118,7 +1163,9 @@ impl App {
 }
 
 fn same_name(a: &str, b: &str) -> bool {
-    let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '_').collect::<String>().to_ascii_lowercase();
+    let norm = |s: &str| {
+        s.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '_').collect::<String>().to_ascii_lowercase()
+    };
     norm(a) == norm(b)
 }
 
@@ -1133,7 +1180,8 @@ fn exe_dir() -> std::path::PathBuf {
 /// Opens a console running `tizenctl.exe <args>` that stays open afterwards.
 fn run_cli(args: &[&str]) {
     let exe = exe_dir().join("tizenctl.exe");
-    let quoted: Vec<String> = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() }).collect();
+    let quoted: Vec<String> =
+        args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() }).collect();
     let params = format!("/k \"\"{}\" {}\"", exe.display(), quoted.join(" "));
     log!("running: cmd {params}");
     unsafe {
@@ -1143,9 +1191,23 @@ fn run_cli(args: &[&str]) {
 
 fn open_file(p: &std::path::Path) {
     unsafe {
-        let r = ShellExecuteW(None, w!("open"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        let r = ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(p.as_os_str()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
         if (r.0 as isize) <= 32 {
-            ShellExecuteW(None, w!("open"), w!("notepad.exe"), &HSTRING::from(p.as_os_str()), PCWSTR::null(), SW_SHOWNORMAL);
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("notepad.exe"),
+                &HSTRING::from(p.as_os_str()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
         }
     }
 }

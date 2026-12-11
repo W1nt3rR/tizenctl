@@ -1,0 +1,11 @@
+[package]
+name = "tizen-levels"
+description = "Overflow-free step and clamp arithmetic for setting levels, formally verified with Anneal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "tizen_levels"
+
+# No dependencies, on purpose: Anneal only verifies dependency-free crates.
