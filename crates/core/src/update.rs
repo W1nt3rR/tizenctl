@@ -210,7 +210,9 @@ pub fn install_kind() -> Result<Install> {
 }
 
 fn classify(dir: &Path, exe: &str, user: Option<String>, machine: Option<String>) -> Install {
-    let is_target = dir.ancestors().take(3).any(|a| {
+    // Anywhere under a cargo `target` folder: `target\release`, `target\<triple>\release`,
+    // and newer cargo's `target\debug\build\<crate>\<hash>\out` for test binaries.
+    let is_target = dir.ancestors().any(|a| {
         a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"))
             && a.parent().is_some_and(|p| p.join("Cargo.toml").exists())
     });
@@ -543,9 +545,31 @@ mod tests {
             classify(dir, "tizenctl.exe", other, None),
             Install::Portable { dir: dir.to_path_buf(), exe: "tizenctl.exe".into() }
         );
-        // This crate's own target folder (where the test runs) is a dev build.
-        let exe = std::env::current_exe().unwrap();
-        assert_eq!(classify(exe.parent().unwrap(), "x.exe", None, None), Install::Dev);
+    }
+
+    #[test]
+    fn dev_builds_are_recognised() {
+        let root = std::env::temp_dir().join(format!("tizenctl-dev-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("project").join("target");
+        let layouts = [
+            target.join("release"),
+            target.join("x86_64-pc-windows-msvc").join("release"),
+            target.join("debug").join("deps"),
+            target.join("debug").join("build").join("tizen-core").join("0123abcd").join("out"),
+        ];
+        for d in &layouts {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Without a Cargo.toml next to it, `target` is just a folder name.
+        for d in &layouts {
+            assert!(matches!(classify(d, "tizenctl.exe", None, None), Install::Portable { .. }), "{}", d.display());
+        }
+        fs::write(root.join("project").join("Cargo.toml"), "").unwrap();
+        for d in &layouts {
+            assert_eq!(classify(d, "tizenctl.exe", None, None), Install::Dev, "{}", d.display());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
