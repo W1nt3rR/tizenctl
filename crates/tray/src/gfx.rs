@@ -12,7 +12,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
@@ -56,6 +56,7 @@ impl Rect {
 
 pub struct Gfx {
     pub d2d: ID2D1Factory,
+    dw: IDWriteFactory,
     pub text: IDWriteTextFormat,
     pub text_right: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
@@ -108,8 +109,17 @@ impl Gfx {
                 icon: format(&dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 16.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 icon_small: format(&dw, icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
                 d2d,
+                dw,
             })
         }
+    }
+
+    /// Width of `s` in DIPs, as drawn with `f`.
+    pub fn text_width(&self, s: &str, f: &IDWriteTextFormat) -> f32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { self.dw.CreateTextLayout(&wide, f, 10_000.0, 100.0).and_then(|l| l.GetMetrics(&mut m)) }
+            .map_or(0.0, |_| m.widthIncludingTrailingWhitespace)
     }
 
     pub fn create_target(&self, hwnd: HWND, width: u32, height: u32, dpi: f32) -> Result<ID2D1HwndRenderTarget> {

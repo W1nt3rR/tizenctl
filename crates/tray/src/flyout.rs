@@ -33,6 +33,7 @@ use crate::theme::{rgb, Theme};
 use crate::worker::Job;
 
 pub const WIDTH: f32 = 360.0;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAD: f32 = 16.0;
 const MORE_SETTINGS: [Setting; 6] =
     [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint, Setting::Volume];
@@ -305,8 +306,10 @@ impl Flyout {
             }
         };
 
-        // Header
+        // Header: the title, then this build's version in small grey text.
         draw(&|p| p.text("Brightness", Rect::new(PAD, y, 200.0, 28.0), &g.title, t.text));
+        let version_x = PAD + g.text_width("Brightness", &g.title) + 8.0;
+        draw(&|p| p.text(&format!("v{VERSION}"), Rect::new(version_x, y + 1.5, 80.0, 28.0), &g.small, t.text2));
         if mons.len() > 1 {
             let on = cfg.general.link;
             let r = Rect::new(w - PAD - 100.0, y, 100.0, 28.0);

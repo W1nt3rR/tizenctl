@@ -61,7 +61,8 @@ subnet.
 ## Tray app
 
 - **Left-click** the sun icon to open the slider panel. The panel shows one
-  brightness slider per monitor; **Linked** moves them together.
+  brightness slider per monitor; **Linked** moves them together. The version is next to
+  the panel's title.
   - The mouse wheel works over any slider. The arrow keys and PageUp/PageDown work while
     the panel is open.
   - **More settings** has contrast, sharpness, shadow detail, colour, tint, volume and
