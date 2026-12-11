@@ -57,11 +57,17 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `schedule.rs`: time-of-day and sunrise/sunset schedule with fades. Pure logic, plus the
   `Runner`.
 - `probe.rs`: capability checks. `pending.rs`: latest-wins coalescing of requests.
-- `autostart.rs`: the HKCU Run key.
+- `autostart.rs`: the HKCU Run key. `registry.rs`: reading registry strings.
+- `update.rs`: updates from GitHub releases. It checks, downloads, verifies against
+  `SHA256SUMS.txt`, runs the installer or swaps a portable copy's exes, and cleans up.
+- `web.rs`: HTTPS GET over WinHTTP, with normal certificate validation, redirects and
+  the system proxy. Only `update.rs` uses it; the monitors keep their pinned client.
 
 `crates/tray/src`:
 
 - `app.rs`: state, the hidden window, the message loop, power events and rediscovery.
+- `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
+  text.
 - `worker.rs`: one thread per monitor.
 - `flyout.rs`: the slider panel.
 - `osd.rs`: the hotkey indicator.
@@ -118,6 +124,20 @@ Code rules:
 - **Step arithmetic goes through `Setting::step` / `tizen_levels`.** Values come from the
   command line, the config file and the monitor, so never assume they are small. Plain `+`
   wraps in release builds; use saturating operations.
+- **Updates** (`update.rs`, `updater.rs`, installer script):
+  - Download only from this repo's release URLs and verify every file against
+    `SHA256SUMS.txt` before using it.
+  - Never overwrite a running exe. The installer closes the tray app first; a portable
+    copy renames running exes to `*.old`.
+  - Everything is matched by name, so renaming any of these breaks updating for copies
+    already installed:
+    - the release asset names (`tizenctl-X.Y.Z-x64-setup.exe`, `tizenctl.exe`,
+      `tizenctl-tray.exe`, `SHA256SUMS.txt`);
+    - the installer's `AppId` (`update.rs` reads its uninstall key);
+    - the tray window class `TizenCtlTrayMain` (the installer and `tizenctl update`
+      find the tray app by it).
+  - The tray app restarts itself with `--wait-pid <old pid>`, so the new instance waits
+    for the old one to exit.
 - **Tray power events:**
   - `PBT_APMRESUMEAUTOMATIC` fires on every resume: refresh only.
   - `PBT_APMRESUMESUSPEND` means a user woke the PC: only then power the monitors on.
@@ -156,3 +176,5 @@ x86-64 Linux only). The spec is [Spec.lean](crates/levels/verify/Spec.lean), the
 - Bump it, commit, then push a `vX.Y.Z` tag.
 - `build.yml` refuses a tag that doesn't match the version. It builds the installer, the
   portable exes, a zip and checksums, and publishes the GitHub release.
+- The release is what installed copies update to, so keep the asset names (see Updates
+  under Code rules). The updater reads releases anonymously, so the repo must be public.

@@ -11,6 +11,7 @@ use tizen_core::config::{self, Config, Monitor};
 use tizen_core::device::{Device, DEFAULT_PORT};
 use tizen_core::discovery::{self, Sweep};
 use tizen_core::power::{self, WakeOutcome};
+use tizen_core::update::{self, Prepared, Version};
 use tizen_core::{autostart, probe, Choice, Error, Setting, Target};
 
 #[derive(Parser)]
@@ -109,6 +110,16 @@ enum Cmd {
     Raw { method: String, params: Option<String> },
     /// Start the tray app with Windows: on, off, or show.
     Autostart { state: Option<OnOff> },
+    /// Install the newest release from GitHub, like the tray app's "Update and
+    /// restart". Every file is checked against the release's SHA256SUMS.txt.
+    Update {
+        /// Only check for a newer release; download nothing.
+        #[arg(long)]
+        check: bool,
+        /// Install the latest release even if this copy is the same version or newer.
+        #[arg(long)]
+        force: bool,
+    },
     /// Print the config file path.
     ConfigPath,
 }
@@ -169,6 +180,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> R<bool> {
+    // Needs no config, so a broken config file can't block an update.
+    if let Cmd::Update { check, force } = cli.cmd {
+        return update_cmd(cli, check, force);
+    }
     let mut cfg = Config::load()?;
     match &cli.cmd {
         Cmd::Brightness { value: None } | Cmd::Get { setting: Some(Setting::Backlight) } => {
@@ -273,6 +288,7 @@ fn run(cli: &Cli) -> R<bool> {
         }
         Cmd::Probe { modes } => probe_cmd(cli, &mut cfg, *modes),
         Cmd::Autostart { state } => autostart_cmd(*state),
+        Cmd::Update { .. } => unreachable!("handled before loading the config"),
         Cmd::ConfigPath => {
             println!("{}", config::path().display());
             Ok(true)
@@ -809,6 +825,82 @@ fn autostart_cmd(state: Option<OnOff>) -> R<bool> {
     Ok(true)
 }
 
+/// `tizenctl update`: the command-line side of the tray app's "Update and restart".
+fn update_cmd(cli: &Cli, check_only: bool, force: bool) -> R<bool> {
+    update::cleanup();
+    let current = Version::current();
+    let release = update::latest()?;
+    let newer = release.is_newer();
+    let report = |action: &str| {
+        json!({
+            "current": current.to_string(),
+            "latest": release.version.to_string(),
+            "update_available": newer,
+            "page": release.page,
+            "action": action,
+        })
+    };
+    if check_only || !(newer || force) {
+        if cli.json {
+            println!("{}", report("none"));
+        } else if newer {
+            println!("tizenctl {} is available (you have {current}).", release.version);
+            println!("Release notes: {}", release.page);
+            println!("Run `tizenctl update` to install it.");
+        } else {
+            println!("tizenctl {current} is up to date (the latest release is {}).", release.version);
+        }
+        return Ok(true);
+    }
+
+    let install = update::install_kind()?;
+    if !cli.json {
+        println!("Downloading tizenctl {}…", release.version);
+    }
+    let mut shown = None;
+    let prepared = update::prepare(&release, &install, &mut |done, total| {
+        if cli.json || total == 0 {
+            return;
+        }
+        let pct = done.saturating_mul(100) / total;
+        if shown != Some(pct) {
+            shown = Some(pct);
+            eprint!("\r{pct:>3}%");
+        }
+    });
+    if shown.is_some() {
+        eprintln!();
+    }
+    let action = match prepared? {
+        Prepared::Installer { setup, all_users } => {
+            update::run_installer(&setup, all_users)?;
+            if !cli.json {
+                println!("Checked against SHA256SUMS.txt. The installer is running.");
+                if all_users {
+                    println!("This copy is installed for all users, so Windows asks for administrator rights.");
+                }
+                println!("It closes the tray app while it works and starts it again when it's done.");
+            }
+            "installer"
+        }
+        Prepared::Portable { dir, files } => {
+            update::swap(&files)?;
+            let restarted = update::restart_tray(&dir);
+            if !cli.json {
+                println!("Checked against SHA256SUMS.txt and updated to {}.", release.version);
+                if restarted {
+                    println!("The tray app is restarting.");
+                }
+            }
+            "replaced"
+        }
+    };
+    if cli.json {
+        println!("{}", report(action));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +921,6 @@ mod tests {
         Cli::try_parse_from(["tizenctl", "-m", "Left,Right", "set", "tint", "-5"]).unwrap();
         Cli::try_parse_from(["tizenctl", "set", "brightness", "60%"]).unwrap();
         assert!(Cli::try_parse_from(["tizenctl", "set", "nonsense", "1"]).is_err());
+        Cli::try_parse_from(["tizenctl", "update", "--check", "--json"]).unwrap();
     }
 }

@@ -1,0 +1,272 @@
+//! Update checks and "Update and restart" for the tray app (`tizen_core::update`
+//! does the work).
+//!
+//! With `check_updates` on, the first check runs a minute after start and then
+//! twice a day. A newer release shows a notification once, an "Update and
+//! restart" item at the top of the menu and a banner in the panel.
+
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, SystemTime};
+
+use tizen_core::update::{self, Prepared, Release, Version};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
+
+use crate::app::{App, BalloonAction, WM_APP_UPDATE};
+
+/// The update timer first fires this long after start, then every `TICK_MS`.
+pub const FIRST_TICK_MS: u32 = 60_000;
+pub const TICK_MS: u32 = 60 * 60_000;
+/// Time between automatic checks.
+const EVERY: Duration = Duration::from_secs(12 * 3600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading(u8),
+    Installing,
+}
+
+/// Results from the background thread, posted as `WM_APP_UPDATE`.
+pub enum Event {
+    Checked { result: Result<Release, String>, manual: bool },
+    Progress(u8),
+    Installing,
+    InstallerExited(Option<i32>),
+    Replaced,
+    Failed(String),
+}
+
+/// The panel's update banner.
+pub struct Banner {
+    pub text: String,
+    pub button: Option<&'static str>,
+    pub error: bool,
+}
+
+#[derive(Default)]
+pub struct Updater {
+    phase: Cell<Phase>,
+    /// The latest release, when it is newer than this build.
+    available: RefCell<Option<Release>>,
+    last_check: Cell<Option<SystemTime>>,
+    notified: Cell<Option<Version>>,
+    failed: Cell<bool>,
+}
+
+impl Updater {
+    pub fn available(&self) -> Option<Version> {
+        self.available.borrow().as_ref().map(|r| r.version)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.phase.get() != Phase::Idle
+    }
+
+    /// The new release's page, or the list of releases.
+    pub fn page(&self) -> String {
+        self.available.borrow().as_ref().map(|r| r.page.clone()).unwrap_or_else(|| update::RELEASES_PAGE.into())
+    }
+
+    /// From the timer: checks when automatic checks are on and one is due.
+    pub fn tick(&self, app: &App) {
+        if !app.cfg.borrow().general.check_updates || self.busy() {
+            return;
+        }
+        let due = self.last_check.get().is_none_or(|t| t.elapsed().map_or(true, |e| e >= EVERY));
+        if due {
+            self.check(app, false);
+        }
+    }
+
+    /// Looks for a new release in the background. A manual check always reports back.
+    pub fn check(&self, app: &App, manual: bool) {
+        if self.busy() {
+            return;
+        }
+        self.phase.set(Phase::Checking);
+        let hwnd = app.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let result = update::latest().map_err(|e| e.to_string());
+            post(hwnd, Event::Checked { result, manual });
+        });
+    }
+
+    /// "Update and restart": download, verify, install over this copy, restart.
+    pub fn start(&self, app: &App) {
+        let Some(release) = self.available.borrow().clone() else { return };
+        if self.busy() {
+            return;
+        }
+        log!("updating to {}", release.version);
+        self.failed.set(false);
+        self.phase.set(Phase::Downloading(0));
+        app.flyout.refit();
+        let hwnd = app.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let mut shown = 0u8;
+            let mut progress = |done: u64, total: u64| {
+                let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100) as u8;
+                if pct != shown {
+                    shown = pct;
+                    post(hwnd, Event::Progress(pct));
+                }
+            };
+            let prepared = update::install_kind().and_then(|kind| update::prepare(&release, &kind, &mut progress));
+            match prepared {
+                Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                Ok(Prepared::Installer { setup, all_users }) => match update::run_installer(&setup, all_users) {
+                    Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                    Ok(mut setup) => {
+                        post(hwnd, Event::Installing);
+                        // A successful install closes this app before the setup
+                        // program exits, so this only arrives when it didn't.
+                        let code = setup.wait().ok().and_then(|s| s.code());
+                        post(hwnd, Event::InstallerExited(code));
+                    }
+                },
+                Ok(Prepared::Portable { files, .. }) => match update::swap(&files) {
+                    Ok(()) => post(hwnd, Event::Replaced),
+                    Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                },
+            }
+        });
+    }
+
+    pub fn on_event(&self, app: &App, ev: Event) {
+        let current = Version::current();
+        match ev {
+            Event::Checked { result: Ok(release), manual } => {
+                self.phase.set(Phase::Idle);
+                self.last_check.set(Some(SystemTime::now()));
+                self.failed.set(false);
+                let v = release.version;
+                if release.is_newer() {
+                    log!("update check: {v} is available (this is {current})");
+                    *self.available.borrow_mut() = Some(release);
+                    if manual || self.notified.get() != Some(v) {
+                        self.notified.set(Some(v));
+                        app.notify(
+                            &format!("tizenctl {v} is available"),
+                            &format!("You have {current}. Click here, then choose Update and restart."),
+                            false,
+                            BalloonAction::Update,
+                        );
+                    }
+                } else {
+                    log!("update check: up to date ({current}; latest release {v})");
+                    *self.available.borrow_mut() = None;
+                    if manual {
+                        app.notify(
+                            "tizenctl is up to date",
+                            &format!("You have the latest version, {current}."),
+                            false,
+                            BalloonAction::None,
+                        );
+                    }
+                }
+            }
+            Event::Checked { result: Err(e), manual } => {
+                // Not counted as a check: the next hourly tick tries again.
+                self.phase.set(Phase::Idle);
+                log!("update check failed: {e}");
+                if manual {
+                    app.notify("Couldn't check for updates", &e, true, BalloonAction::None);
+                }
+            }
+            Event::Progress(p) => {
+                if matches!(self.phase.get(), Phase::Downloading(_)) {
+                    self.phase.set(Phase::Downloading(p));
+                }
+            }
+            Event::Installing => {
+                log!("update: installer started");
+                self.phase.set(Phase::Installing);
+            }
+            Event::InstallerExited(Some(0)) => {
+                // Installed, but this app wasn't closed (e.g. the installer didn't find it).
+                log!("update: installer finished; restarting");
+                self.restart(app);
+            }
+            Event::InstallerExited(code) => self.fail(
+                app,
+                match code {
+                    Some(2) | Some(5) => "The update was cancelled.".to_string(),
+                    Some(c) => format!(
+                        "The installer stopped (exit code {c}). Its log is %LOCALAPPDATA%\\tizenctl\\updates\\setup.log."
+                    ),
+                    None => "The installer stopped.".to_string(),
+                },
+            ),
+            Event::Replaced => {
+                log!("update: files replaced; restarting");
+                self.restart(app);
+            }
+            Event::Failed(e) => self.fail(app, e),
+        }
+        app.flyout.refit();
+    }
+
+    fn fail(&self, app: &App, e: String) {
+        log!("update failed: {e}");
+        self.phase.set(Phase::Idle);
+        self.failed.set(true);
+        app.notify("Update failed", &e, true, BalloonAction::None);
+    }
+
+    /// Starts this program's exe again (just replaced) and quits. The new instance
+    /// waits for this one to exit before it takes over (`--wait-pid` in main.rs).
+    pub fn restart(&self, app: &App) {
+        let started = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe).arg("--wait-pid").arg(std::process::id().to_string()).spawn()
+        });
+        match started {
+            Ok(_) => unsafe {
+                let _ = DestroyWindow(app.hwnd);
+            },
+            Err(e) => {
+                log!("restart failed: {e}");
+                self.phase.set(Phase::Idle);
+                app.notify("Restart tizenctl to finish the update", &e.to_string(), true, BalloonAction::None);
+            }
+        }
+    }
+
+    pub fn banner(&self) -> Option<Banner> {
+        let banner = |text: String, button, error| Some(Banner { text, button, error });
+        match self.phase.get() {
+            Phase::Downloading(p) => banner(format!("Downloading the update… {p}%"), None, false),
+            Phase::Installing => banner("Installing the update…".into(), None, false),
+            Phase::Idle | Phase::Checking => {
+                let v = self.available()?;
+                if self.failed.get() {
+                    banner(format!("Updating to {v} failed"), Some("Try again"), true)
+                } else {
+                    banner(format!("tizenctl {v} is available"), Some("Update and restart"), false)
+                }
+            }
+        }
+    }
+
+    /// The first line of the Updates menu.
+    pub fn status(&self) -> String {
+        let current = Version::current();
+        match (self.phase.get(), self.available()) {
+            (Phase::Checking, _) => format!("Version {current} · checking…"),
+            (Phase::Downloading(p), _) => format!("Version {current} · downloading {p}%"),
+            (Phase::Installing, _) => format!("Version {current} · installing…"),
+            (Phase::Idle, Some(v)) => format!("Version {current} · {v} available"),
+            (Phase::Idle, None) if self.last_check.get().is_some() => format!("Version {current} · up to date"),
+            (Phase::Idle, None) => format!("Version {current}"),
+        }
+    }
+}
+
+fn post(hwnd: isize, ev: Event) {
+    let ptr = Box::into_raw(Box::new(ev));
+    if unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_UPDATE, WPARAM(0), LPARAM(ptr as isize)) }.is_err() {
+        drop(unsafe { Box::from_raw(ptr) });
+    }
+}

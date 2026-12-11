@@ -12,13 +12,14 @@ mod icon;
 mod log;
 mod osd;
 mod theme;
+mod updater;
 mod worker;
 
 use tizen_core::Config;
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -26,6 +27,15 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log::write(&format!("PANIC: {info}"))));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Started by an older instance after an update: let it exit first, so its
+        // instance mutex, hotkeys and tray icon are gone.
+        if let Some(pid) = wait_pid() {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(h, 15_000);
+                let _ = CloseHandle(h);
+            }
+        }
 
         // Single instance: a second launch just opens the existing flyout.
         let _mutex = CreateMutexW(None, true, w!("Local\\tizenctl-tray-instance"));
@@ -76,4 +86,15 @@ fn main() {
         }
         log!("exiting");
     }
+}
+
+/// `--wait-pid <pid>`
+fn wait_pid() -> Option<u32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--wait-pid" {
+            return args.next()?.parse().ok();
+        }
+    }
+    None
 }

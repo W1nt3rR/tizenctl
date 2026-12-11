@@ -17,6 +17,7 @@
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 
 [Setup]
+; Never change: the updater (crates/core/src/update.rs) finds installed copies by it.
 AppId={{8C1F5E2A-4B7D-4E8A-9C3F-2D6B1A7E9F40}
 AppName={#AppName}
 AppVersion={#AppVersion}
@@ -65,11 +66,28 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{app}\tizenctl-tray.exe"; Description: "Start tizenctl now"; Flags: nowait postinstall skipifsilent
+; After a silent update, start the tray app again if it was running: as the user who
+; started the update, not as the administrator an all-users install elevates to.
+Filename: "{app}\tizenctl-tray.exe"; Flags: nowait runasoriginaluser; Check: RestartTray
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM tizenctl-tray.exe"; Flags: runhidden; RunOnceId: "StopTray"
 
 [Code]
+const
+  { The tray app's main window class (MAIN_CLASS in crates/tray/src/app.rs). }
+  TrayClass = 'TizenCtlTrayMain';
+  WMClose = $0010; { WM_CLOSE }
+
+var
+  TrayWasRunning: Boolean;
+
+{ A silent install is an update ("Update and restart" or `tizenctl update`). }
+function RestartTray: Boolean;
+begin
+  Result := WizardSilent and TrayWasRunning;
+end;
+
 function NeedsAddPath(Dir: string): Boolean;
 var
   Path: string;
@@ -100,11 +118,26 @@ begin
   RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path);
 end;
 
-{ Stop a running tray app so its exe can be replaced during an upgrade. }
+{ Stop a running tray app so its exe can be replaced during an upgrade. Ask it to
+  quit first, so it removes its tray icon; then make sure. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  RC: Integer;
+  Wnd: HWND;
+  I, RC: Integer;
 begin
+  Wnd := FindWindowByClassName(TrayClass);
+  TrayWasRunning := Wnd <> 0;
+  if TrayWasRunning then
+  begin
+    PostMessage(Wnd, WMClose, 0, 0);
+    I := 0;
+    while (I < 50) and (FindWindowByClassName(TrayClass) <> 0) do
+    begin
+      Sleep(100);
+      I := I + 1;
+    end;
+    Sleep(300);
+  end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM tizenctl-tray.exe', '', SW_HIDE, ewWaitUntilTerminated, RC);
   Result := '';
 end;

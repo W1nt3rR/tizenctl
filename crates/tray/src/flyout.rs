@@ -47,6 +47,7 @@ pub enum Hit {
     Gear,
     Pair(usize),
     Setup,
+    Update,
 }
 
 #[derive(Default)]
@@ -479,6 +480,30 @@ impl Flyout {
             }
         }
 
+        // Update banner
+        if let Some(b) = app.updater.banner() {
+            let r = Rect::new(PAD, y, inner, 44.0);
+            let button = b.button.map(|label| (label, Rect::new(r.right() - 8.0 - 132.0, y + 7.0, 132.0, 30.0)));
+            let text_w = inner - 24.0 - button.map_or(0.0, |(_, br)| br.w + 8.0);
+            draw(&|p| {
+                p.fill(r, 8.0, with_alpha(if b.error { t.danger } else { t.accent }, 0.14));
+                p.text(
+                    &b.text,
+                    Rect::new(PAD + 12.0, y, text_w, r.h),
+                    &g.small,
+                    if b.error { t.danger } else { t.text },
+                );
+                if let Some((label, br)) = button {
+                    p.fill(br, 6.0, t.accent);
+                    p.text(label, br, &g.small_center, t.on_accent);
+                }
+            });
+            if let Some((_, br)) = button {
+                items.push((br, Hit::Update));
+            }
+            y += r.h + 12.0;
+        }
+
         // Footer
         draw(&|p| p.fill(Rect::new(PAD, y, inner, 1.0), 0.0, t.divider));
         y += 7.0;
@@ -557,6 +582,7 @@ impl Flyout {
                 self.hide();
                 app.setup();
             }
+            Hit::Update => app.updater.start(app),
         }
         self.invalidate();
     }

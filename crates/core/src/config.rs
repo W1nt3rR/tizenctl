@@ -52,6 +52,8 @@ pub struct General {
     /// For `sunrise` / `sunset` schedule entries.
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// Let the tray app look for a new release now and then (GitHub, twice a day).
+    pub check_updates: bool,
 }
 
 impl Default for General {
@@ -66,6 +68,7 @@ impl Default for General {
             wake_on_lan: true,
             latitude: None,
             longitude: None,
+            check_updates: true,
         }
     }
 }

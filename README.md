@@ -72,9 +72,33 @@ subnet.
   - per-monitor power on/off/restart, input, picture mode, colour tone, mute, and pair again;
   - all monitors on/off;
   - schedule on/pause, turning monitors off/on with the PC, and Start with Windows;
-  - set up monitors, the config file and the log.
+  - set up monitors, the config file, the log and **Updates**.
 
 The tray app reloads the config file automatically when you save it.
+
+## Updates
+
+The tray app checks this project's GitHub releases a minute after it starts and then
+twice a day. When a new version is out:
+
+1. A notification tells you once.
+2. The panel shows a banner, and the menu has **Update to X and restart**.
+3. **Update and restart** downloads the new version and checks it against the release's
+   `SHA256SUMS.txt`. Then it installs it where this copy is and reopens the tray app.
+
+How it installs depends on how you got tizenctl:
+
+- **Installer:** it runs the new installer without the wizard; only a progress window
+  shows. It keeps your folder and options. An install for all users asks for
+  administrator rights.
+- **Portable folder or single exes:** it replaces `tizenctl.exe` and `tizenctl-tray.exe`
+  in their folder. A running exe is moved aside (`*.old`, deleted later), never
+  overwritten.
+
+Turn automatic checks off with **Updates › Check automatically**, or
+`check_updates = false` in the config file. **Check for updates now** works either way.
+From the command line, `tizenctl update --check` only checks, and `tizenctl update`
+installs the new version the same way.
 
 ## Command line
 
@@ -94,6 +118,7 @@ tizenctl raw getTVStates       any IP Control method; '{"param":value}' as a sec
 tizenctl discover [--scan]     list Samsung devices on the network
 tizenctl setup | pair | add NAME IP | remove NAME | list | probe [--modes]
 tizenctl autostart on|off
+tizenctl update [--check]      install the newest release (see Updates)
 ```
 
 `-m` accepts names separated by commas (`-m Left,Right`); without it, commands act on
@@ -116,6 +141,7 @@ follow_power = "off"              # "off" | "sleep" | "display"
 wake_on_lan = true
 latitude = 51.5                   # only needed for sunrise/sunset entries
 longitude = -0.1
+check_updates = true              # tray app looks for new releases twice a day
 
 [schedule]
 enabled = true
@@ -283,6 +309,11 @@ To publish a release:
 The workflow checks that the tag matches the version in `Cargo.toml`. It then builds the
 installer, the portable exes and zip, and checksums, and publishes them as a GitHub release.
 
+The updater depends on that release: its `vX.Y.Z` tag, and the assets
+`tizenctl-X.Y.Z-x64-setup.exe`, `tizenctl.exe`, `tizenctl-tray.exe` and `SHA256SUMS.txt`.
+It reads releases without signing in, so the repository must be public. Drafts and
+pre-releases are never offered.
+
 ## Security notes
 
 - With IP Remote on, any device on your LAN can *ask* to pair. The on-screen Allow prompt
@@ -292,6 +323,11 @@ installer, the portable exes and zip, and checksums, and publishes them as a Git
   - Every G70D seen so far presents the **same** certificate. So the pin only stops the
     token being sent to something that isn't a Samsung IP Control endpoint.
 - The protocol is undocumented, and a firmware update could change it.
+- Updates come only from this repository's GitHub releases, over HTTPS with normal
+  certificate validation. Every file is checked against the release's `SHA256SUMS.txt`.
+  That catches a corrupted or swapped download, but not a compromised release: the
+  binaries are not signed. The only data sent is a request for the latest release, with
+  the user agent `tizenctl/<version>`.
 
 ## Credits
 

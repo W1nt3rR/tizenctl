@@ -14,11 +14,14 @@ pub mod lock;
 pub mod pending;
 pub mod power;
 pub mod probe;
+mod registry;
 pub mod rpc;
 pub mod schedule;
 pub mod secret;
 pub mod settings;
 pub mod transport;
+pub mod update;
+pub mod web;
 pub mod wol;
 
 pub use config::{Config, FollowPower, Monitor};

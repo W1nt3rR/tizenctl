@@ -8,7 +8,7 @@ use tizen_core::config::{self, Config, FollowPower};
 use tizen_core::discovery::{self, Found, Sweep};
 use tizen_core::probe::display_choice;
 use tizen_core::schedule::Runner;
-use tizen_core::{autostart, Choice, Setting, Target};
+use tizen_core::{autostart, update, Choice, Setting, Target};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Power::{
@@ -27,6 +27,7 @@ use crate::flyout::Flyout;
 use crate::gfx::Gfx;
 use crate::osd::Osd;
 use crate::theme::Theme;
+use crate::updater::{self, Updater};
 use crate::worker::{Event, Job, Message, Worker};
 use crate::{hotkeys, icon, log};
 
@@ -34,6 +35,12 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_WORKER: u32 = WM_APP + 2;
 pub const WM_APP_SHOW: u32 = WM_APP + 3;
 pub const WM_APP_DISCOVERED: u32 = WM_APP + 4;
+/// From `tizenctl update` after it replaced this exe (WM_APP + 5).
+pub const WM_APP_RESTART: u32 = update::WM_TRAY_RESTART;
+pub const WM_APP_UPDATE: u32 = WM_APP + 6;
+const _: () = assert!(WM_APP_RESTART > WM_APP_DISCOVERED && WM_APP_RESTART < WM_APP_UPDATE);
+/// The installer and `tizenctl update` find the tray app by this class
+/// (`update::TRAY_WINDOW_CLASS`).
 pub const MAIN_CLASS: PCWSTR = w!("TizenCtlTrayMain");
 
 const TRAY_ID: u32 = 1;
@@ -42,6 +49,7 @@ const HOTKEY_DOWN: i32 = 2;
 const TIMER_SCHEDULE: usize = 1;
 const TIMER_CONFIG: usize = 2;
 const TIMER_REFRESH: usize = 3;
+const TIMER_UPDATE: usize = 4;
 
 /// Background rediscovery (SSDP only) while a monitor is offline: first after this
 /// long, then backing off to the maximum while nothing turns up.
@@ -100,14 +108,20 @@ enum MenuAction {
     MuteToggle(usize),
     Repair(usize),
     Choose(usize, Choice, String),
+    Update,
+    CheckUpdates,
+    ToggleCheckUpdates,
+    ReleaseNotes,
 }
 
 /// What the balloon click should do.
 #[derive(Clone, Copy, PartialEq)]
-enum BalloonAction {
+pub enum BalloonAction {
     None,
     Setup,
     Repair(usize),
+    /// Open the panel, which shows the "Update and restart" banner.
+    Update,
 }
 
 pub struct App {
@@ -133,6 +147,7 @@ pub struct App {
     pub hotkey_problem: RefCell<Option<String>>,
     menu_actions: RefCell<HashMap<u32, MenuAction>>,
     balloon: Cell<BalloonAction>,
+    pub updater: Updater,
 }
 
 thread_local! {
@@ -188,6 +203,7 @@ impl App {
             hotkey_problem: RefCell::new(None),
             menu_actions: RefCell::new(HashMap::new()),
             balloon: Cell::new(BalloonAction::None),
+            updater: Updater::default(),
         }));
         APP.with(|a| a.set(Some(app)));
 
@@ -200,7 +216,9 @@ impl App {
             SetTimer(Some(hwnd), TIMER_SCHEDULE, 30_000, None);
             SetTimer(Some(hwnd), TIMER_CONFIG, 2_000, None);
             SetTimer(Some(hwnd), TIMER_REFRESH, 60_000, None);
+            SetTimer(Some(hwnd), TIMER_UPDATE, updater::FIRST_TICK_MS, None);
         }
+        update::cleanup();
         if let Some(e) = cfg_error {
             app.notify("Config file has an error", &e, true, BalloonAction::None);
         } else if app.cfg.borrow().monitors.is_empty() {
@@ -410,7 +428,7 @@ impl App {
         }
     }
 
-    fn notify(&self, title: &str, text: &str, warning: bool, action: BalloonAction) {
+    pub fn notify(&self, title: &str, text: &str, warning: bool, action: BalloonAction) {
         self.balloon.set(action);
         let mut nid = self.nid();
         nid.uFlags = NIF_INFO;
@@ -892,6 +910,9 @@ impl App {
         };
 
         let open_id = add(menu, "Open", MenuAction::Open, false, true);
+        if let (Some(v), false) = (self.updater.available(), self.updater.busy()) {
+            add(menu, &format!("Update to {v} and restart"), MenuAction::Update, false, true);
+        }
         sep(menu);
 
         let cfg = self.cfg.borrow().clone();
@@ -1038,6 +1059,13 @@ impl App {
         add(menu, "Set up monitors…", MenuAction::Setup, false, true);
         add(menu, "Open config file", MenuAction::OpenConfig, false, true);
         add(menu, "Open log", MenuAction::OpenLog, false, true);
+        if let Ok(um) = unsafe { CreatePopupMenu() } {
+            add(um, &self.updater.status(), MenuAction::Open, false, false);
+            add(um, "Check for updates now", MenuAction::CheckUpdates, false, !self.updater.busy());
+            add(um, "Check automatically", MenuAction::ToggleCheckUpdates, cfg.general.check_updates, true);
+            add(um, "Release notes", MenuAction::ReleaseNotes, false, true);
+            sub(menu, "Updates", um, true);
+        }
         sep(menu);
         add(menu, "Quit", MenuAction::Quit, false, true);
 
@@ -1135,6 +1163,17 @@ impl App {
                     self.job(i, Job::RefreshFull);
                 }
             }
+            MenuAction::Update => {
+                self.updater.start(self);
+                self.flyout.show();
+            }
+            MenuAction::CheckUpdates => self.updater.check(self, true),
+            MenuAction::ToggleCheckUpdates => {
+                let on = !self.cfg.borrow().general.check_updates;
+                self.update_config(|c| c.general.check_updates = on);
+                self.updater.tick(self);
+            }
+            MenuAction::ReleaseNotes => open_url(&self.updater.page()),
         }
     }
 
@@ -1150,6 +1189,7 @@ impl App {
         match self.balloon.replace(BalloonAction::None) {
             BalloonAction::Setup => run_cli(&["setup"]),
             BalloonAction::Repair(i) => self.run_action(MenuAction::Repair(i)),
+            BalloonAction::Update => self.flyout.show(),
             BalloonAction::None => {}
         }
     }
@@ -1186,6 +1226,12 @@ fn run_cli(args: &[&str]) {
     log!("running: cmd {params}");
     unsafe {
         ShellExecuteW(None, w!("open"), w!("cmd.exe"), &HSTRING::from(params), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn open_url(url: &str) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(url), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
 }
 
@@ -1243,6 +1289,16 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             app.flyout.show();
             LRESULT(0)
         }
+        WM_APP_UPDATE => {
+            let ev = unsafe { Box::from_raw(lp.0 as *mut updater::Event) };
+            app.updater.on_event(app, *ev);
+            LRESULT(0)
+        }
+        WM_APP_RESTART => {
+            log!("restart requested (the exe was updated)");
+            app.updater.restart(app);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             app.on_hotkey(wp.0 as i32);
             LRESULT(0)
@@ -1255,6 +1311,10 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.maybe_rediscover();
                 }
                 TIMER_REFRESH => app.refresh_all(false),
+                TIMER_UPDATE => {
+                    unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::TICK_MS, None) };
+                    app.updater.tick(app);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -1289,4 +1349,15 @@ pub fn cursor_pos() -> POINT {
         let _ = GetCursorPos(&mut p);
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_class_matches_the_updater() {
+        // The installer script and `tizenctl update` find the running tray app by it.
+        assert_eq!(unsafe { MAIN_CLASS.to_string() }.unwrap(), update::TRAY_WINDOW_CLASS);
+    }
 }
