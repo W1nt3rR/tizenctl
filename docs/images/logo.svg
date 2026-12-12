@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>tizenctl</title>
+  <!-- Everything is centred on (128, 128). -->
+  <circle cx="128" cy="128" r="128" fill="#723523"/>
+  <g fill="none" stroke="#FFDBD1" stroke-width="10" stroke-linecap="round">
+    <!-- The sun: a ring, and eight rays from radius 50 to 66, one every 45 degrees. -->
+    <circle cx="128" cy="128" r="30"/>
+    <path d="M128 78V62"/>
+    <path d="M128 78V62" transform="rotate(45 128 128)"/>
+    <path d="M128 78V62" transform="rotate(90 128 128)"/>
+    <path d="M128 78V62" transform="rotate(135 128 128)"/>
+    <path d="M128 78V62" transform="rotate(180 128 128)"/>
+    <path d="M128 78V62" transform="rotate(225 128 128)"/>
+    <path d="M128 78V62" transform="rotate(270 128 128)"/>
+    <path d="M128 78V62" transform="rotate(315 128 128)"/>
+  </g>
+</svg>

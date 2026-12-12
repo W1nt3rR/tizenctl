@@ -1,7 +1,7 @@
 <!-- markdownlint-disable MD033 MD041 -->
 <div align="center">
 
-<img src="docs/images/logo.png" width="88" alt="">
+<img src="docs/images/logo.svg" width="88" alt="">
 
 # tizenctl
 
