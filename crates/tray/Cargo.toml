@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 tizen-core.workspace = true
 chrono.workspace = true
+material-colors.workspace = true
+windows-numerics.workspace = true
 
 [dependencies.windows]
 workspace = true

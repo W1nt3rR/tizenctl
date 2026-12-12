@@ -264,10 +264,13 @@ impl App {
                 st.name = m.name.clone();
                 st.needs_pair = !m.is_paired();
                 st.pair_warned = st.needs_pair;
+                if demo() {
+                    demo_state(mons.len(), &mut st);
+                }
                 mons.push(st);
             }
         }
-        {
+        if !demo() {
             let mut workers = self.workers.borrow_mut();
             for (i, m) in cfg.monitors.iter().enumerate() {
                 let w = Worker::spawn(m.clone(), i, gen, self.hwnd);
@@ -278,7 +281,7 @@ impl App {
         self.register_hotkeys(&cfg);
         self.register_power(&cfg);
         self.runner.borrow_mut().reset();
-        self.flyout.tab_clamp(cfg.monitors.len());
+        self.flyout.clamp_page(cfg.monitors.len());
         self.update_tooltip();
         self.flyout.relayout();
     }
@@ -894,6 +897,7 @@ impl App {
     /// The right-click menu. Kept short on purpose: everything else is in the panel.
     pub fn show_menu(&self, x: i32, y: i32) {
         self.flyout.hide();
+        crate::theme::menu_mode(self.theme.get().dark);
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
         let mut actions: Vec<Action> = Vec::new();
         let mut add = |text: &str, action: Action| {
@@ -1113,6 +1117,36 @@ impl App {
     }
 }
 
+/// Debug builds only: with `TIZENCTL_TRAY_DEMO` set, the monitors get sample
+/// state and no workers start, to try the panel with a placeholder config.
+fn demo() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("TIZENCTL_TRAY_DEMO").is_some()
+}
+
+/// Sample state: the first two monitors on with different values, the third
+/// offline, a fourth not paired.
+fn demo_state(i: usize, st: &mut MonState) {
+    st.needs_pair = i == 3;
+    st.online = Some(i != 2);
+    st.power = Some("powerOn".into());
+    for s in [
+        Setting::Backlight,
+        Setting::Contrast,
+        Setting::Sharpness,
+        Setting::Shadow,
+        Setting::Color,
+        Setting::Tint,
+        Setting::Volume,
+    ] {
+        let (lo, hi) = s.range();
+        st.values.insert(s, lo + (hi - lo) * (5 - i.min(3) as i64) / 8);
+    }
+    st.mute = Some(false);
+    st.picture_mode = Some("Standard".into());
+    st.color_tone = Some("Warm1".into());
+    st.input = Some("HDMI1".into());
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
         s.chars().filter(|c| !c.is_whitespace() && *c != '-' && *c != '_').collect::<String>().to_ascii_lowercase()
@@ -1235,8 +1269,9 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(1)
         }
         WM_SETTINGCHANGE => {
+            // Light/dark mode or the accent colour may have changed.
             app.update_icon();
-            app.flyout.invalidate();
+            app.flyout.relayout();
             LRESULT(0)
         }
         WM_DESTROY => {

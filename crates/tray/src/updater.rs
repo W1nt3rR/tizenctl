@@ -49,6 +49,8 @@ pub struct Banner {
     pub detail: Option<String>,
     pub button: Option<&'static str>,
     pub error: bool,
+    /// Download progress in percent.
+    pub progress: Option<u8>,
 }
 
 /// The outcome of a check from the menu, shown in the panel until it closes:
@@ -278,11 +280,14 @@ impl Updater {
     }
 
     pub fn banner(&self) -> Option<Banner> {
-        let banner = |icon, text: String, detail, button, error| Some(Banner { icon, text, detail, button, error });
+        let banner = |icon, text: String, detail, button, error| {
+            Some(Banner { icon, text, detail, button, error, progress: None })
+        };
         match self.phase.get() {
-            Phase::Downloading(p) => {
-                banner(glyph::DOWNLOAD, format!("Downloading the update… {p}%"), None, None, false)
-            }
+            Phase::Downloading(p) => Some(Banner {
+                progress: Some(p),
+                ..banner(glyph::DOWNLOAD, format!("Downloading the update… {p}%"), None, None, false)?
+            }),
             Phase::Installing => banner(glyph::DOWNLOAD, "Installing the update…".into(), None, None, false),
             Phase::Checking if self.manual.get() => {
                 banner(glyph::SYNC, "Checking for updates…".into(), None, None, false)
@@ -319,17 +324,19 @@ impl Updater {
         app.flyout.refit();
     }
 
-    /// One line for the About page.
-    pub fn state_text(&self) -> String {
+    /// The state of updates for a list row: a headline and a second line.
+    pub fn status(&self) -> (String, Option<String>) {
         let checked = self.last_check.get().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%H:%M"));
         match (self.phase.get(), self.available()) {
-            (Phase::Checking, _) => "Checking for updates…".into(),
-            (Phase::Downloading(p), _) => format!("Downloading the update… {p}%"),
-            (Phase::Installing, _) => "Installing the update…".into(),
-            (Phase::Idle, Some(v)) => format!("tizenctl {v} is available"),
+            (Phase::Checking, _) => ("Checking for updates…".into(), None),
+            (Phase::Downloading(p), _) => (format!("Downloading the update… {p}%"), None),
+            (Phase::Installing, _) => ("Installing the update…".into(), None),
+            (Phase::Idle, Some(v)) => {
+                (format!("Version {v} is available"), Some(format!("You have {}", Version::current())))
+            }
             (Phase::Idle, None) => match checked {
-                Some(t) => format!("Up to date (checked at {t})"),
-                None => "Not checked for updates yet".into(),
+                Some(t) => ("Up to date".into(), Some(format!("Checked at {t}"))),
+                None => ("Not checked yet".into(), None),
             },
         }
     }

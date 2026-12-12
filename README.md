@@ -60,15 +60,17 @@ subnet.
 
 ## Tray app
 
-Everything is in the panel that opens when you **left-click** the sun icon:
+Everything is in the panel that opens when you **left-click** the sun icon. It follows
+Google's Material 3 design: its colours come from your Windows accent colour, in light or
+dark mode to match Windows.
 
-- One brightness slider per monitor; **Linked** moves them together. The version is next
-  to the title.
+- One brightness slider per monitor. **Sync brightness** moves them together. The version
+  is at the bottom.
   - The mouse wheel works over any slider. The arrow keys and PageUp/PageDown work while
     the panel is open.
-- **More settings**, for one monitor at a time:
+- Click a monitor's name for the rest of its settings:
   - **Picture:** contrast, sharpness, shadow detail, colour, tint, volume and mute.
-  - **Modes and input:** picture mode, colour tone and input.
+  - **Mode and input:** picture mode, colour tone and input.
   - **Power:** power on, off and restart, and pairing the monitor again.
 - The gear opens **Settings**:
   - Start with Windows, the schedule (on, off, pause), and turning the monitors off and on
@@ -76,6 +78,8 @@ Everything is in the panel that opens when you **left-click** the sun icon:
   - all monitors on or off;
   - update checks and the release channel (see [Updates](#updates));
   - finding and pairing monitors, the config file, the log, and **About**.
+- **Keyboard:** Tab moves between controls, Enter or Space uses one, the arrow keys move a
+  focused slider, and Esc goes back or closes the panel. Long pages scroll.
 
 The **right-click** menu is short: Open, Settings, About and Exit, plus **Update to X and
 restart** when an update is waiting.
@@ -91,7 +95,7 @@ The tray app checks this project's GitHub releases a minute after it starts and 
 twice a day. When a new version is out:
 
 1. A notification tells you once.
-2. The panel shows a banner, and the menu has **Update to X and restart**.
+2. The panel shows a card, and the menu has **Update to X and restart**.
 3. **Update and restart** downloads the new version and checks it against the release's
    `SHA256SUMS.txt`. Then it installs it where this copy is and reopens the tray app.
 

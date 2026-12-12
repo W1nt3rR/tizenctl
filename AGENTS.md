@@ -23,6 +23,11 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   its own single-instance lock. Also point `APPDATA` and `LOCALAPPDATA` at a scratch folder
   whose config has placeholder monitors and no tokens, and turn off its schedule, power
   following and hotkeys. "Start with Windows" still writes the real HKCU Run key.
+- **Looking at the panel without monitors** (debug builds only):
+  - `TIZENCTL_TRAY_DEMO=1` gives the configured monitors sample values and starts no
+    workers. The first two are on, the third is offline and the fourth is not paired.
+  - `TIZENCTL_TRAY_THEME=light|dark` and `TIZENCTL_TRAY_SEED=RRGGBB` override the Windows
+    mode and accent colour.
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
   sets 120-column lines with `use_small_heuristics = "Max"`. CI runs
   `cargo fmt --all -- --check`.
@@ -74,11 +79,18 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
   text.
 - `worker.rs`: one thread per monitor.
-- `flyout.rs`: the panel. The main page has the sliders and "More settings" (Picture,
-  Modes and input, Power); there are also Settings and About pages. Small widgets
-  (`Ui::switch_row`, `pills`, `segments`) lay out and draw in one pass.
+- `flyout.rs`: the panel window: pages and navigation, scrolling under a pinned top bar,
+  hover, press, keyboard focus and hit-testing.
+- `pages.rs`: the pages. Main has a slider per monitor; a monitor's row opens its page
+  (Picture, Mode and input, Power); there are also Settings and About.
+- `ui.rs`: Material 3 widgets (top bar, tabs, grouped list `Row`s with switches, sliders,
+  segmented buttons, chips and buttons, `Notice` cards). A `Ui` lays out and draws a
+  page in one pass and records each control's rectangle for hit-testing.
 - `osd.rs`: the hotkey indicator.
-- `gfx.rs`, `theme.rs`, `icon.rs`: drawing.
+- `theme.rs`: Material 3 colour roles generated from the Windows accent colour
+  (`material-colors`, tonal spot scheme), and dark mode for the right-click menu.
+- `gfx.rs`, `icon.rs`: drawing (the Material type scale, shapes, text layout) and the
+  tray icon.
 - `hotkeys.rs`, `log.rs`: hotkey parsing and the log (`%APPDATA%\tizenctl\tray.log`).
 
 ## Hard rules
@@ -145,9 +157,14 @@ Code rules:
       find the tray app by it).
   - The tray app restarts itself with `--wait-pid <old pid>`, so the new instance waits
     for the old one to exit.
-- **Tray UI:** the right-click menu stays at Open, Settings, About and Exit (plus "Update
-  to X and restart"). New features go in the panel: add an `Action` in `app.rs`, a
-  control in `flyout.rs`.
+- **Tray UI:**
+  - The right-click menu stays at Open, Settings, About and Exit (plus "Update to X and
+    restart"). New features go in the panel: add an `Action` in `app.rs` and a `Row` (or
+    other widget) in `pages.rs`.
+  - Follow Material 3. Take colours from `Theme` roles, never hard-coded values, and use
+    the `Fonts` type scale. Build new controls in `ui.rs` with state layers and a focus
+    ring.
+  - Check changes in both light and dark mode (see "Looking at the panel" above).
 - **Tray power events:**
   - `PBT_APMRESUMEAUTOMATIC` fires on every resume: refresh only.
   - `PBT_APMRESUMESUSPEND` means a user woke the PC: only then power the monitors on.

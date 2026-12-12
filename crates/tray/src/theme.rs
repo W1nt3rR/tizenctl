@@ -1,35 +1,50 @@
-//! Light/dark mode and accent colour from the Windows personalisation settings.
+//! Colours: a Material 3 colour scheme ("tonal spot", the Material You default)
+//! generated from the Windows accent colour, light or dark to match the Windows
+//! app mode.
 
-use windows::core::HSTRING;
+use material_colors::color::Rgb;
+use material_colors::dynamic_color::{DynamicScheme, Variant};
+use windows::core::{w, HSTRING, PCSTR};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const ACCENT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent";
+/// Windows' default blue, when the accent colour can't be read.
+const FALLBACK_SEED: u32 = 0x0078D4;
 
+pub type Color = D2D1_COLOR_F;
+
+/// Material 3 colour roles. `bg` and `card` pick surface roles for the panel's
+/// background and for the grouped lists on it.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
     /// Taskbar is dark (decides the tray icon colour).
     pub taskbar_dark: bool,
-    pub bg: D2D1_COLOR_F,
-    pub hover: D2D1_COLOR_F,
-    pub text: D2D1_COLOR_F,
-    pub text2: D2D1_COLOR_F,
-    pub track: D2D1_COLOR_F,
-    pub accent: D2D1_COLOR_F,
-    pub on_accent: D2D1_COLOR_F,
-    pub danger: D2D1_COLOR_F,
-    pub divider: D2D1_COLOR_F,
+    pub bg: Color,
+    pub card: Color,
+    pub surface_highest: Color,
+    pub on_surface: Color,
+    pub on_surface_variant: Color,
+    pub outline: Color,
+    pub outline_variant: Color,
+    pub primary: Color,
+    pub on_primary: Color,
+    pub primary_container: Color,
+    pub on_primary_container: Color,
+    pub secondary: Color,
+    pub secondary_container: Color,
+    pub on_secondary_container: Color,
+    pub error: Color,
+    pub on_error: Color,
+    pub error_container: Color,
+    pub on_error_container: Color,
 }
 
-pub fn rgb(hex: u32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
-        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
-        b: (hex & 0xFF) as f32 / 255.0,
-        a: 1.0,
-    }
+fn color(c: Rgb) -> Color {
+    Color { r: c.red as f32 / 255.0, g: c.green as f32 / 255.0, b: c.blue as f32 / 255.0, a: 1.0 }
 }
 
 fn read_dword(path: &str, name: &str) -> Option<u32> {
@@ -51,8 +66,9 @@ fn read_dword(path: &str, name: &str) -> Option<u32> {
     Some(v)
 }
 
-/// AccentPalette: 8 RGBA entries, light3..dark3. Dark UI uses light2, light UI uses dark1.
-fn accent_palette() -> Option<[u8; 32]> {
+/// The Windows accent colour: entry 3 of AccentPalette (light3, light2, light1,
+/// accent, dark1, dark2, dark3, unused; RGBA each).
+fn accent() -> Option<u32> {
     let mut buf = [0u8; 32];
     let mut size = 32u32;
     unsafe {
@@ -68,52 +84,115 @@ fn accent_palette() -> Option<[u8; 32]> {
         .ok()
         .ok()?;
     }
-    (size >= 32).then_some(buf)
+    (size >= 32).then(|| u32::from_be_bytes([0, buf[12], buf[13], buf[14]]))
 }
 
 impl Theme {
     pub fn current() -> Theme {
-        let dark = read_dword(PERSONALIZE, "AppsUseLightTheme").map(|v| v == 0).unwrap_or(false);
+        let mut dark = read_dword(PERSONALIZE, "AppsUseLightTheme").map(|v| v == 0).unwrap_or(false);
         let taskbar_dark = read_dword(PERSONALIZE, "SystemUsesLightTheme").map(|v| v == 0).unwrap_or(true);
-        let palette = accent_palette();
-        let pick = |i: usize, fallback: u32| {
-            palette
-                .map(|p| D2D1_COLOR_F {
-                    r: p[i * 4] as f32 / 255.0,
-                    g: p[i * 4 + 1] as f32 / 255.0,
-                    b: p[i * 4 + 2] as f32 / 255.0,
-                    a: 1.0,
-                })
-                .unwrap_or_else(|| rgb(fallback))
-        };
-        if dark {
-            Theme {
-                dark,
-                taskbar_dark,
-                bg: rgb(0x202020),
-                hover: rgb(0x2D2D2D),
-                text: rgb(0xFFFFFF),
-                text2: rgb(0xC5C5C5),
-                track: rgb(0x8B8B8B),
-                accent: pick(1, 0x4CC2FF),
-                on_accent: rgb(0x000000),
-                danger: rgb(0xFF99A4),
-                divider: rgb(0x3A3A3A),
+        let mut seed = accent().unwrap_or(FALLBACK_SEED);
+        if cfg!(debug_assertions) {
+            // Debug builds: try the other mode or another accent without changing Windows.
+            if let Ok(mode) = std::env::var("TIZENCTL_TRAY_THEME") {
+                dark = mode == "dark";
             }
-        } else {
-            Theme {
-                dark,
-                taskbar_dark,
-                bg: rgb(0xF3F3F3),
-                hover: rgb(0xE9E9E9),
-                text: rgb(0x1A1A1A),
-                text2: rgb(0x5D5D5D),
-                track: rgb(0x868686),
-                accent: pick(4, 0x005FB8),
-                on_accent: rgb(0xFFFFFF),
-                danger: rgb(0xC42B1C),
-                divider: rgb(0xE0E0E0),
+            if let Some(v) = std::env::var("TIZENCTL_TRAY_SEED").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()) {
+                seed = v;
             }
         }
+        Theme::from_seed(seed, dark, taskbar_dark)
+    }
+
+    pub fn from_seed(seed: u32, dark: bool, taskbar_dark: bool) -> Theme {
+        let seed = Rgb::new((seed >> 16) as u8, (seed >> 8) as u8, seed as u8);
+        let s = DynamicScheme::by_variant(seed, &Variant::TonalSpot, dark, None);
+        let (bg, card) = if dark {
+            (s.surface_container_low(), s.surface_container_high())
+        } else {
+            (s.surface_container(), s.surface_container_lowest())
+        };
+        Theme {
+            dark,
+            taskbar_dark,
+            bg: color(bg),
+            card: color(card),
+            surface_highest: color(s.surface_container_highest()),
+            on_surface: color(s.on_surface()),
+            on_surface_variant: color(s.on_surface_variant()),
+            outline: color(s.outline()),
+            outline_variant: color(s.outline_variant()),
+            primary: color(s.primary()),
+            on_primary: color(s.on_primary()),
+            primary_container: color(s.primary_container()),
+            on_primary_container: color(s.on_primary_container()),
+            secondary: color(s.secondary()),
+            secondary_container: color(s.secondary_container()),
+            on_secondary_container: color(s.on_secondary_container()),
+            error: color(s.error()),
+            on_error: color(s.on_error()),
+            error_container: color(s.error_container()),
+            on_error_container: color(s.on_error_container()),
+        }
+    }
+
+    /// The `COLORREF` (0x00BBGGRR) of a colour, for DWM attributes.
+    pub fn colorref(c: Color) -> u32 {
+        let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        b(c.r) | (b(c.g) << 8) | (b(c.b) << 16)
+    }
+}
+
+/// Makes Win32 popup menus (the right-click menu) follow the app's light or dark
+/// mode. Windows has no public switch for this: it uses uxtheme's unnamed exports
+/// SetPreferredAppMode (135) and FlushMenuThemes (136), as Explorer-style apps do
+/// on Windows 10 1903 and later. Does nothing when they are missing.
+pub fn menu_mode(dark: bool) {
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    unsafe {
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let ordinal = |n: usize| GetProcAddress(ux, PCSTR(n as *const u8));
+        if let (Some(set), Some(flush)) = (ordinal(135), ordinal(136)) {
+            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+            set(if dark { FORCE_DARK } else { FORCE_LIGHT });
+            flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemes_have_readable_text() {
+        // Relative luminance contrast, as WCAG defines it.
+        fn lum(c: Color) -> f32 {
+            let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        }
+        fn contrast(a: Color, b: Color) -> f32 {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+        for seed in [0x0078D4, 0xF07A30, 0x6B6B6B, 0x10893E, 0xE81123] {
+            for dark in [false, true] {
+                let t = Theme::from_seed(seed, dark, true);
+                assert!(t.dark == dark);
+                assert!(contrast(t.on_surface, t.card) >= 7.0, "{seed:06X} dark={dark}");
+                assert!(contrast(t.on_surface_variant, t.card) >= 4.5, "{seed:06X} dark={dark}");
+                assert!(contrast(t.on_primary, t.primary) >= 4.5, "{seed:06X} dark={dark}");
+                assert!(contrast(t.on_secondary_container, t.secondary_container) >= 4.5);
+                assert!(contrast(t.on_error_container, t.error_container) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn colorref_is_bgr() {
+        let c = Color { r: 0x12 as f32 / 255.0, g: 0x34 as f32 / 255.0, b: 0x56 as f32 / 255.0, a: 1.0 };
+        assert_eq!(Theme::colorref(c), 0x563412);
     }
 }

@@ -11,7 +11,9 @@ mod icon;
 #[macro_use]
 mod log;
 mod osd;
+mod pages;
 mod theme;
+mod ui;
 mod updater;
 mod worker;
 

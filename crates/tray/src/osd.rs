@@ -8,7 +8,9 @@ use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -17,10 +19,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{app, cursor_pos};
-use crate::gfx::{glyph, with_alpha, Painter, Rect};
+use crate::gfx::{glyph, Align, Painter, Rect};
+use crate::theme::Theme;
 
-const W: f32 = 300.0;
-const ROW: f32 = 28.0;
+const W: f32 = 320.0;
+const ROW: f32 = 40.0;
 const HIDE_TIMER: usize = 10;
 const HIDE_AFTER_MS: u32 = 1600;
 
@@ -72,7 +75,7 @@ impl Osd {
     }
 
     fn height(n: usize) -> f32 {
-        16.0 + ROW * n.max(1) as f32 + 12.0
+        12.0 + ROW * n.max(1) as f32 + 12.0
     }
 
     pub fn show(&self) {
@@ -94,6 +97,8 @@ impl Osd {
             let work = mi.rcWork;
             let x = (work.left + work.right - w) / 2;
             let y = work.bottom - h - (64.0 * s) as i32;
+            let border = Theme::colorref(app.theme.get().outline_variant);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if let Some(rt) = self.rt.borrow().as_ref() {
                 let _ = rt.Resize(&D2D_SIZE_U { width: w as u32, height: h as u32 });
@@ -139,26 +144,38 @@ impl Osd {
         let result = unsafe {
             rt.SetDpi(self.dpi.get(), self.dpi.get());
             rt.BeginDraw();
-            rt.Clear(Some(&t.bg));
-            if let Ok(p) = Painter::new(&rt) {
+            rt.Clear(Some(&t.card));
+            if let Ok(p) = Painter::new(&rt, g) {
                 let mons = app.mons.borrow();
-                let mut y = 16.0;
+                let mut y = 12.0;
                 for m in mons.iter() {
-                    let v = m.values.get(&Setting::Backlight).copied();
-                    p.text(glyph::SUN, Rect::new(14.0, y, 22.0, ROW), &g.icon_small, t.text2);
-                    p.text(&m.name, Rect::new(40.0, y, 80.0, ROW), &g.small, t.text);
-                    let bar = Rect::new(124.0, y + ROW / 2.0 - 2.0, W - 124.0 - 56.0, 4.0);
-                    p.fill(bar, 2.0, with_alpha(t.track, 0.5));
-                    if let (Some(v), true) = (v, m.usable()) {
-                        let f = v as f32 / Setting::Backlight.range().1 as f32;
-                        p.fill(Rect::new(bar.x, bar.y, bar.w * f, bar.h), 2.0, t.accent);
+                    let v = m.values.get(&Setting::Backlight).copied().filter(|_| m.usable());
+                    let cy = y + ROW / 2.0;
+                    p.text(
+                        glyph::SUN,
+                        Rect::new(16.0, cy - 12.0, 24.0, 24.0),
+                        &g.f.icon,
+                        t.on_surface_variant,
+                        Align::Center,
+                    );
+                    p.text(&m.name, Rect::new(52.0, y, 76.0, ROW), &g.f.label_large, t.on_surface, Align::Start);
+                    // A linear indicator: the level, a gap, the rest and a stop dot.
+                    let bar = Rect::new(136.0, cy - 4.0, W - 136.0 - 60.0, 8.0);
+                    let done = v.map_or(0.0, |v| bar.w * v as f32 / Setting::Backlight.range().1 as f32);
+                    if done > 0.0 {
+                        p.fill(Rect::new(bar.x, bar.y, done, bar.h), 4.0, t.primary);
+                    }
+                    let rest = if done > 0.0 { done + 4.0 } else { 0.0 };
+                    if rest < bar.w {
+                        p.fill(Rect::new(bar.x + rest, bar.y, bar.w - rest, bar.h), 4.0, t.secondary_container);
+                        p.circle(bar.right() - 4.0, cy, 2.0, t.primary);
                     }
                     let label = if m.online == Some(false) {
                         "off".to_string()
                     } else {
                         v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())
                     };
-                    p.text(&label, Rect::new(W - 52.0, y, 38.0, ROW), &g.text_right, t.text);
+                    p.text(&label, Rect::new(W - 56.0, y, 40.0, ROW), &g.f.label_large, t.on_surface, Align::End);
                     y += ROW;
                 }
             }
