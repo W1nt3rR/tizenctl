@@ -754,10 +754,11 @@ impl App {
             .collect();
         let plan = cfg.schedule.plan(&now, loc, &first)?;
         let next = plan.next.map(|n| {
-            let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &first).map(|p| p.value);
+            // The next entry's own value, not the start of its fade.
+            let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &first).map(|p| p.target);
             format!("next {}{}", n.format("%H:%M"), later.map(|v| format!(" → {v}")).unwrap_or_default())
         });
-        let base = if plan.fading { format!("Schedule fading to {}", plan.value) } else { "Schedule on".to_string() };
+        let base = if plan.fading { format!("Schedule fading to {}", plan.target) } else { "Schedule on".to_string() };
         Some(match (paused.is_empty(), next) {
             (true, Some(n)) => format!("{base} · {n}"),
             (true, None) => base,

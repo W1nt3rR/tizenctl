@@ -146,13 +146,17 @@ impl Schedule {
             target = (from as f64 + (value as f64 - from as f64) * frac.clamp(0.0, 1.0)).round() as i64;
             fading = target != value;
         }
-        Some(Plan { value: target, since, next, fading })
+        Some(Plan { value: target, target: value, since, next, fading })
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan<Tz: TimeZone> {
+    /// The value now: part way through a fade, between the previous entry's value
+    /// and `target`.
     pub value: i64,
+    /// The value of the entry in force.
+    pub target: i64,
     /// Start of the entry currently in force.
     pub since: DateTime<Tz>,
     pub next: Option<DateTime<Tz>>,
@@ -339,7 +343,11 @@ mod tests {
         s.fade_minutes = 30;
         let p = s.plan(&at(20, 15), None, "x").unwrap();
         assert_eq!(p.value, 25);
+        assert_eq!(p.target, 10);
         assert!(p.fading);
+        // Just after an entry starts its fade, the value is still the old one.
+        assert_eq!(s.plan(&at(20, 0), None, "x").unwrap().value, 40);
+        assert_eq!(s.plan(&at(20, 0), None, "x").unwrap().target, 10);
         assert_eq!(s.plan(&at(20, 45), None, "x").unwrap().value, 10);
     }
 
