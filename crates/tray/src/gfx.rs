@@ -335,7 +335,7 @@ impl<'a> Painter<'a> {
         let r = self.at(r);
         let max = (r.w / 2.0).min(r.h / 2.0);
         let [tl, tr, br, bl] = radii.map(|x| x.clamp(0.0, max));
-        let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        let pt = |x: f32, y: f32| Vector2::new(x, y);
         let arc = |x: f32, y: f32, radius: f32| D2D1_ARC_SEGMENT {
             point: pt(x, y),
             size: D2D_SIZE_F { width: radius, height: radius },
@@ -385,8 +385,8 @@ impl<'a> Painter<'a> {
     pub fn circle(&self, cx: f32, cy: f32, radius: f32, c: D2D1_COLOR_F) {
         self.color(c);
         let mut e = D2D1_ELLIPSE { radiusX: radius, radiusY: radius, ..Default::default() };
-        e.point.X = cx;
-        e.point.Y = cy + self.dy.get();
+        e.point.x = cx;
+        e.point.y = cy + self.dy.get();
         unsafe { self.rt.FillEllipse(&e, &self.brush) };
     }
 
@@ -407,7 +407,7 @@ impl<'a> Painter<'a> {
 
     fn draw_layout(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: D2D1_COLOR_F) {
         self.color(c);
-        unsafe { self.rt.DrawTextLayout(Vector2 { X: x, Y: y }, l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
+        unsafe { self.rt.DrawTextLayout(Vector2::new(x, y), l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP) };
     }
 
     /// Clips to `r` (window coordinates, not offset) until `unclip`.
