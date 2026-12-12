@@ -123,4 +123,11 @@ jobs:
 
           The binaries are not code-signed, so Windows SmartScreen may warn on first launch.
           "@ | Set-Content notes.md
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --title "tizenctl $v" --notes-file notes.md --generate-notes
+          # A tag like v0.3.0-beta.1 is a pre-release: only copies on the beta
+          # channel update to it (crates/core/src/update.rs).
+          $flags = @()
+          if ($v -match '-') {
+            $flags += '--prerelease'
+            "**Beta.** Copies on the beta release channel update to this; stable copies don't.`n`n" + (Get-Content notes.md -Raw) | Set-Content notes.md
+          }
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --title "tizenctl $v" --notes-file notes.md --generate-notes @flags

@@ -24,7 +24,7 @@ pub mod update;
 pub mod web;
 pub mod wol;
 
-pub use config::{Config, FollowPower, Monitor};
+pub use config::{Channel, Config, FollowPower, Monitor};
 pub use device::{Choice, Device};
 pub use error::{Error, Result};
 pub use settings::{Setting, Target};

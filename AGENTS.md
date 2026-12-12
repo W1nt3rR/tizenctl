@@ -19,6 +19,10 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   `TIZENCTL_LIVE=1 cargo test -p tizen-core --test live -- --ignored`.
 - **Scratch config:** `TIZENCTL_CONFIG=<path>` points the CLI at a throwaway config file.
   Use it to test failure paths instead of touching `%APPDATA%\tizenctl\config.toml`.
+- **Trying a tray build** next to the installed one: `TIZENCTL_TRAY_INSTANCE=dev` gives it
+  its own single-instance lock. Also point `APPDATA` and `LOCALAPPDATA` at a scratch folder
+  whose config has placeholder monitors and no tokens, and turn off its schedule, power
+  following and hotkeys. "Start with Windows" still writes the real HKCU Run key.
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
   sets 120-column lines with `use_small_heuristics = "Max"`. CI runs
   `cargo fmt --all -- --check`.
@@ -65,11 +69,14 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 
 `crates/tray/src`:
 
-- `app.rs`: state, the hidden window, the message loop, power events and rediscovery.
+- `app.rs`: state, the hidden window, the message loop, power events, rediscovery,
+  `Action` (everything the menu and the panel can do) and the short right-click menu.
 - `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
   text.
 - `worker.rs`: one thread per monitor.
-- `flyout.rs`: the slider panel.
+- `flyout.rs`: the panel. The main page has the sliders and "More settings" (Picture,
+  Modes and input, Power); there are also Settings and About pages. Small widgets
+  (`Ui::switch_row`, `pills`, `segments`) lay out and draw in one pass.
 - `osd.rs`: the hotkey indicator.
 - `gfx.rs`, `theme.rs`, `icon.rs`: drawing.
 - `hotkeys.rs`, `log.rs`: hotkey parsing and the log (`%APPDATA%\tizenctl\tray.log`).
@@ -88,8 +95,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   - Never re-pair a monitor unless its token was rejected. Each monitor has one token slot,
     and pairing again signs other tools out.
 - **Don't stop or replace the user's installed tray app**
-  (`C:\Program Files\tizenctl\tizenctl-tray.exe`) without asking. The tray is
-  single-instance, so a dev build can't run alongside it.
+  (`C:\Program Files\tizenctl\tizenctl-tray.exe`) without asking. To try a build, run a
+  separate instance (see Commands).
 - **Git:** commit or push only when asked. Releases are tag-driven (see Releases).
 
 ## Invariants to keep
@@ -138,6 +145,9 @@ Code rules:
       find the tray app by it).
   - The tray app restarts itself with `--wait-pid <old pid>`, so the new instance waits
     for the old one to exit.
+- **Tray UI:** the right-click menu stays at Open, Settings, About and Exit (plus "Update
+  to X and restart"). New features go in the panel: add an `Action` in `app.rs`, a
+  control in `flyout.rs`.
 - **Tray power events:**
   - `PBT_APMRESUMEAUTOMATIC` fires on every resume: refresh only.
   - `PBT_APMRESUMESUSPEND` means a user woke the PC: only then power the monitors on.
@@ -178,3 +188,6 @@ x86-64 Linux only). The spec is [Spec.lean](crates/levels/verify/Spec.lean), the
   portable exes, a zip and checksums, and publishes the GitHub release.
 - The release is what installed copies update to, so keep the asset names (see Updates
   under Code rules). The updater reads releases anonymously, so the repo must be public.
+- **Betas:** version `X.Y.Z-beta.N` (or `alpha.N`, `rc.N`), tag `vX.Y.Z-beta.N`. The workflow
+  publishes it as a pre-release; only copies on the beta channel take it.
+  `update::Version` orders `beta.1 < beta.2 < rc.1 < X.Y.Z`.

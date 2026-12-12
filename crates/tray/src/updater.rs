@@ -108,11 +108,22 @@ impl Updater {
         if manual {
             *self.note.borrow_mut() = None;
         }
+        let channel = app.cfg.borrow().general.update_channel;
         let hwnd = app.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let result = update::latest().map_err(|e| e.to_string());
+            let result = update::latest(channel).map_err(|e| e.to_string());
             post(hwnd, Event::Checked { result, manual });
         });
+    }
+
+    /// The release channel changed: forget what the old one offered and look again.
+    pub fn channel_changed(&self, app: &App) {
+        if self.busy() {
+            return;
+        }
+        *self.available.borrow_mut() = None;
+        self.failed.set(false);
+        self.check(app, true);
     }
 
     /// "Update and restart": download, verify, install over this copy, restart.
@@ -308,16 +319,18 @@ impl Updater {
         app.flyout.refit();
     }
 
-    /// The first line of the Updates menu.
-    pub fn status(&self) -> String {
-        let current = Version::current();
+    /// One line for the About page.
+    pub fn state_text(&self) -> String {
+        let checked = self.last_check.get().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%H:%M"));
         match (self.phase.get(), self.available()) {
-            (Phase::Checking, _) => format!("Version {current} · checking…"),
-            (Phase::Downloading(p), _) => format!("Version {current} · downloading {p}%"),
-            (Phase::Installing, _) => format!("Version {current} · installing…"),
-            (Phase::Idle, Some(v)) => format!("Version {current} · {v} available"),
-            (Phase::Idle, None) if self.last_check.get().is_some() => format!("Version {current} · up to date"),
-            (Phase::Idle, None) => format!("Version {current}"),
+            (Phase::Checking, _) => "Checking for updates…".into(),
+            (Phase::Downloading(p), _) => format!("Downloading the update… {p}%"),
+            (Phase::Installing, _) => "Installing the update…".into(),
+            (Phase::Idle, Some(v)) => format!("tizenctl {v} is available"),
+            (Phase::Idle, None) => match checked {
+                Some(t) => format!("Up to date (checked at {t})"),
+                None => "Not checked for updates yet".into(),
+            },
         }
     }
 }

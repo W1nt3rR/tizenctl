@@ -12,7 +12,7 @@ use tizen_core::device::{Device, DEFAULT_PORT};
 use tizen_core::discovery::{self, Sweep};
 use tizen_core::power::{self, WakeOutcome};
 use tizen_core::update::{self, Prepared, Version};
-use tizen_core::{autostart, probe, Choice, Error, Setting, Target};
+use tizen_core::{autostart, probe, Channel, Choice, Error, Setting, Target};
 
 #[derive(Parser)]
 #[command(
@@ -119,6 +119,9 @@ enum Cmd {
         /// Install the latest release even if this copy is the same version or newer.
         #[arg(long)]
         force: bool,
+        /// `stable` or `beta` for this run. Default: `update_channel` in the config.
+        #[arg(long)]
+        channel: Option<Channel>,
     },
     /// Print the config file path.
     ConfigPath,
@@ -181,8 +184,8 @@ fn main() -> ExitCode {
 
 fn run(cli: &Cli) -> R<bool> {
     // Needs no config, so a broken config file can't block an update.
-    if let Cmd::Update { check, force } = cli.cmd {
-        return update_cmd(cli, check, force);
+    if let Cmd::Update { check, force, channel } = cli.cmd {
+        return update_cmd(cli, check, force, channel);
     }
     let mut cfg = Config::load()?;
     match &cli.cmd {
@@ -826,14 +829,17 @@ fn autostart_cmd(state: Option<OnOff>) -> R<bool> {
 }
 
 /// `tizenctl update`: the command-line side of the tray app's "Update and restart".
-fn update_cmd(cli: &Cli, check_only: bool, force: bool) -> R<bool> {
+fn update_cmd(cli: &Cli, check_only: bool, force: bool, channel: Option<Channel>) -> R<bool> {
     update::cleanup();
+    // A broken config file must not block updating: fall back to stable.
+    let channel = channel.unwrap_or_else(|| Config::load().map(|c| c.general.update_channel).unwrap_or_default());
     let current = Version::current();
-    let release = update::latest()?;
+    let release = update::latest(channel)?;
     let newer = release.is_newer();
     let report = |action: &str| {
         json!({
             "current": current.to_string(),
+            "channel": channel.name(),
             "latest": release.version.to_string(),
             "update_available": newer,
             "page": release.page,
@@ -844,11 +850,19 @@ fn update_cmd(cli: &Cli, check_only: bool, force: bool) -> R<bool> {
         if cli.json {
             println!("{}", report("none"));
         } else if newer {
-            println!("tizenctl {} is available (you have {current}).", release.version);
+            println!(
+                "tizenctl {} is available on the {} channel (you have {current}).",
+                release.version,
+                channel.name()
+            );
             println!("Release notes: {}", release.page);
             println!("Run `tizenctl update` to install it.");
         } else {
-            println!("tizenctl {current} is up to date (the latest release is {}).", release.version);
+            println!(
+                "tizenctl {current} is up to date (the latest on the {} channel is {}).",
+                channel.name(),
+                release.version
+            );
         }
         return Ok(true);
     }
@@ -922,5 +936,7 @@ mod tests {
         Cli::try_parse_from(["tizenctl", "set", "brightness", "60%"]).unwrap();
         assert!(Cli::try_parse_from(["tizenctl", "set", "nonsense", "1"]).is_err());
         Cli::try_parse_from(["tizenctl", "update", "--check", "--json"]).unwrap();
+        Cli::try_parse_from(["tizenctl", "update", "--channel", "beta"]).unwrap();
+        assert!(Cli::try_parse_from(["tizenctl", "update", "--channel", "nightly"]).is_err());
     }
 }

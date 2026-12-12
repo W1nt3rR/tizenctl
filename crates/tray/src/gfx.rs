@@ -21,10 +21,10 @@ pub mod glyph {
     pub const SUN: &str = "\u{E706}";
     pub const LINK: &str = "\u{E71B}";
     pub const SETTINGS: &str = "\u{E713}";
-    pub const VOLUME: &str = "\u{E767}";
-    pub const MUTE: &str = "\u{E74F}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const CHEVRON_UP: &str = "\u{E70E}";
+    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const BACK: &str = "\u{E72B}";
     pub const CHECK: &str = "\u{E73E}";
     pub const ERROR: &str = "\u{E783}";
     pub const SYNC: &str = "\u{E895}";

@@ -1,4 +1,6 @@
-//! The slider panel that opens from the tray icon.
+//! The panel that opens from the tray icon: brightness sliders, and every other
+//! control behind a click ("More settings", the Settings and About pages). The
+//! right-click menu stays short because everything is here.
 //!
 //! One owner-drawn Direct2D window. `compose` both lays out and draws in a single
 //! pass, so hit-testing always matches what is on screen.
@@ -7,12 +9,13 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use tizen_core::probe::display_choice;
-use tizen_core::{Choice, Setting};
+use tizen_core::{autostart, Channel, Choice, FollowPower, Setting};
 use windows::core::w;
 use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_SIZE_U};
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -27,28 +30,47 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{app, cursor_pos, lo_word, App, MonState};
-use crate::gfx::{glyph, with_alpha, Painter, Rect};
+use crate::app::{app, cursor_pos, lo_word, Action, App};
+use crate::gfx::{glyph, with_alpha, Gfx, Painter, Rect};
 use crate::theme::{rgb, Theme};
-use crate::worker::Job;
 
 pub const WIDTH: f32 = 360.0;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAD: f32 = 16.0;
+/// Content width between the paddings.
+const INNER: f32 = WIDTH - 2.0 * PAD;
 const MORE_SETTINGS: [Setting; 6] =
     [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint, Setting::Volume];
+
+/// Which page the panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Page {
+    #[default]
+    Main,
+    Settings,
+    About,
+}
+
+/// The parts of "More settings" for one monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Section {
+    #[default]
+    Picture,
+    Modes,
+    Power,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
     Slider { mon: usize, setting: Setting },
-    Link,
     More,
     Tab(usize),
-    Mute(usize),
-    Gear,
+    Section(Section),
+    Page(Page),
     Pair(usize),
     Setup,
     Update,
+    Act(Action),
 }
 
 #[derive(Default)]
@@ -66,6 +88,8 @@ pub struct Flyout {
     hidden_at: Cell<Option<Instant>>,
     expanded: Cell<bool>,
     tab: Cell<usize>,
+    page: Cell<Page>,
+    section: Cell<Section>,
     drag: Cell<Option<Hit>>,
     wheel: Cell<i32>,
     layout: RefCell<Layout>,
@@ -144,12 +168,23 @@ impl Flyout {
         app.refresh_all(true);
     }
 
+    /// Opens the panel on `page` (or switches to it).
+    pub fn show_page(&self, page: Page) {
+        self.page.set(page);
+        if self.visible.get() {
+            self.relayout();
+        } else {
+            self.show();
+        }
+    }
+
     pub fn hide(&self) {
         if !self.visible.replace(false) {
             return;
         }
         self.hidden_at.set(Some(Instant::now()));
         self.drag.set(None);
+        self.page.set(Page::Main);
         if let Some(app) = app() {
             app.updater.dismiss();
         }
@@ -291,249 +326,191 @@ impl Flyout {
 
     /// Lays out (and, with a painter, draws) the panel. Returns hit areas and height in DIPs.
     fn compose(&self, app: &App, p: Option<&Painter>) -> Layout {
-        let t = app.theme.get();
-        let g = &app.gfx;
+        let mut ui = Ui { p, t: app.theme.get(), g: &app.gfx, items: Vec::new(), y: 14.0 };
+        let page = self.page.get();
+        match page {
+            Page::Main => self.main_page(app, &mut ui),
+            Page::Settings => settings_page(app, &mut ui),
+            Page::About => about_page(app, &mut ui),
+        }
+        update_banner(app, &mut ui);
+        if page == Page::Main {
+            footer(app, &mut ui);
+        } else {
+            ui.y += 4.0;
+        }
+        Layout { items: ui.items, height: ui.y }
+    }
+
+    fn main_page(&self, app: &App, ui: &mut Ui) {
+        let (t, g) = (ui.t, ui.g);
         let cfg = app.cfg.borrow();
         let mons = app.mons.borrow();
-        let mut items = Vec::new();
-        let w = WIDTH;
-        let inner = w - 2.0 * PAD;
-        let mut y = 14.0;
 
-        let draw = |f: &dyn Fn(&Painter)| {
-            if let Some(p) = p {
-                f(p)
-            }
-        };
-
-        // Header: the title, then this build's version in small grey text.
-        draw(&|p| p.text("Brightness", Rect::new(PAD, y, 200.0, 28.0), &g.title, t.text));
+        // Header: the title, this build's version in small grey text, the link toggle.
+        let y = ui.y;
+        ui.text("Brightness", Rect::new(PAD, y, 200.0, 28.0), &g.title, t.text);
         let version_x = PAD + g.text_width("Brightness", &g.title) + 8.0;
-        draw(&|p| p.text(&format!("v{VERSION}"), Rect::new(version_x, y + 1.5, 80.0, 28.0), &g.small, t.text2));
+        ui.text(&format!("v{VERSION}"), Rect::new(version_x, y + 1.5, 80.0, 28.0), &g.small, t.text2);
         if mons.len() > 1 {
             let on = cfg.general.link;
-            let r = Rect::new(w - PAD - 100.0, y, 100.0, 28.0);
-            draw(&|p| {
+            let r = Rect::new(WIDTH - PAD - 100.0, y, 100.0, 28.0);
+            ui.draw(|p| {
                 if on {
                     p.fill(r, 6.0, with_alpha(t.accent, 0.18));
                 }
-                p.text(
-                    glyph::LINK,
-                    Rect::new(r.x + 4.0, r.y, 24.0, r.h),
-                    &g.icon_small,
-                    if on { t.accent } else { t.text2 },
-                );
-                p.text(
-                    if on { "Linked" } else { "Separate" },
-                    Rect::new(r.x + 28.0, r.y, 70.0, r.h),
-                    &g.small,
-                    if on { t.text } else { t.text2 },
-                );
+                let icon = if on { t.accent } else { t.text2 };
+                p.text(glyph::LINK, Rect::new(r.x + 4.0, r.y, 24.0, r.h), &g.icon_small, icon);
+                let label = if on { "Linked" } else { "Separate" };
+                p.text(label, Rect::new(r.x + 28.0, r.y, 70.0, r.h), &g.small, if on { t.text } else { t.text2 });
             });
-            items.push((r, Hit::Link));
+            ui.items.push((r, Hit::Act(Action::ToggleLink)));
         }
-        y += 38.0;
+        ui.y += 38.0;
 
         if mons.is_empty() {
-            draw(&|p| p.text("No monitors set up yet.", Rect::new(PAD, y, inner, 24.0), &g.text, t.text2));
-            y += 32.0;
-            let r = Rect::new(PAD, y, 150.0, 32.0);
-            draw(&|p| {
-                p.fill(r, 6.0, t.accent);
-                p.text("Set up monitors", r, &g.small_center, t.on_accent);
-            });
-            items.push((r, Hit::Setup));
-            y += 44.0;
+            ui.note("No monitors set up yet.", None);
+            ui.primary("Set up monitors", Hit::Setup);
+            return;
         }
 
         for (i, m) in mons.iter().enumerate() {
+            let y = ui.y;
             let value = m.values.get(&Setting::Backlight).copied();
             let enabled = m.usable() && value.is_some();
-            draw(&|p| p.text(&m.name, Rect::new(PAD, y, inner - 130.0, 22.0), &g.text, t.text));
-            let status_rect = Rect::new(w - PAD - 130.0, y, 130.0, 22.0);
+            ui.text(&m.name, Rect::new(PAD, y, INNER - 130.0, 22.0), &g.text, t.text);
+            let status_rect = Rect::new(WIDTH - PAD - 130.0, y, 130.0, 22.0);
             if m.needs_pair {
-                draw(&|p| p.text("Pair again ›", status_rect, &g.small_right, t.danger));
-                items.push((status_rect, Hit::Pair(i)));
+                ui.text("Pair again ›", status_rect, &g.small_right, t.danger);
+                ui.items.push((status_rect, Hit::Pair(i)));
             } else if m.online == Some(false) {
-                draw(&|p| p.text("offline", status_rect, &g.small_right, t.text2));
+                ui.text("offline", status_rect, &g.small_right, t.text2);
             } else {
                 let s = value.map(|v| v.to_string()).unwrap_or_else(|| "…".into());
-                draw(&|p| p.text(&s, status_rect, &g.text_right, t.text));
+                ui.text(&s, status_rect, &g.text_right, t.text);
             }
-            y += 24.0;
-            let track = Rect::new(PAD + 24.0, y, inner - 24.0, 28.0);
-            draw(&|p| {
+            let y = y + 24.0;
+            let track = Rect::new(PAD + 24.0, y, INNER - 24.0, 28.0);
+            let active = self.drag.get() == Some(Hit::Slider { mon: i, setting: Setting::Backlight });
+            ui.draw(|p| {
                 p.text(glyph::SUN, Rect::new(PAD - 2.0, y, 24.0, 28.0), &g.icon_small, t.text2);
-                slider(
-                    p,
-                    &t,
-                    track,
-                    value,
-                    Setting::Backlight.range(),
-                    enabled,
-                    self.drag.get() == Some(Hit::Slider { mon: i, setting: Setting::Backlight }),
-                );
+                slider(p, &t, track, value, Setting::Backlight.range(), enabled, active);
             });
             if enabled {
-                items.push((track, Hit::Slider { mon: i, setting: Setting::Backlight }));
+                ui.items.push((track, Hit::Slider { mon: i, setting: Setting::Backlight }));
             }
-            y += 32.0;
+            ui.y = y + 32.0;
             if let Some(err) = &m.error {
-                draw(&|p| p.text(err, Rect::new(PAD, y, inner, 18.0), &g.small, t.danger));
-                y += 20.0;
+                ui.note(err, Some(t.danger));
             } else if m.energy_saving.as_deref() == Some("On") {
-                draw(&|p| {
-                    p.text(
-                        "Energy Saving Solution is on: brightness is locked",
-                        Rect::new(PAD, y, inner, 18.0),
-                        &g.small,
-                        t.danger,
-                    )
-                });
-                y += 20.0;
+                ui.note("Energy Saving Solution is on: brightness is locked", Some(t.danger));
             }
-            y += 6.0;
+            ui.y += 6.0;
         }
 
-        if !mons.is_empty() {
-            draw(&|p| p.fill(Rect::new(PAD, y, inner, 1.0), 0.0, t.divider));
-            y += 7.0;
-            let expanded = self.expanded.get();
-            let r = Rect::new(PAD - 6.0, y, inner + 12.0, 30.0);
-            draw(&|p| {
-                p.text("More settings", Rect::new(PAD, y, 200.0, 30.0), &g.text, t.text2);
-                p.text(
-                    if expanded { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN },
-                    Rect::new(w - PAD - 24.0, y, 24.0, 30.0),
-                    &g.icon_small,
-                    t.text2,
-                );
-            });
-            items.push((r, Hit::More));
-            y += 34.0;
+        // "More settings": everything else for one monitor at a time.
+        ui.divider();
+        let expanded = self.expanded.get();
+        let y = ui.y;
+        ui.draw(|p| {
+            p.text("More settings", Rect::new(PAD, y, 200.0, 30.0), &g.text, t.text2);
+            let chevron = if expanded { glyph::CHEVRON_UP } else { glyph::CHEVRON_DOWN };
+            p.text(chevron, Rect::new(WIDTH - PAD - 24.0, y, 24.0, 30.0), &g.icon_small, t.text2);
+        });
+        ui.items.push((Rect::new(PAD - 6.0, y, INNER + 12.0, 30.0), Hit::More));
+        ui.y += 34.0;
+        if !expanded {
+            return;
+        }
+        let tab = self.tab.get().min(mons.len() - 1);
+        if mons.len() > 1 {
+            let tabs: Vec<Pill> = mons
+                .iter()
+                .enumerate()
+                .map(|(i, m)| Pill { label: &m.name, selected: i == tab, enabled: true, hit: Hit::Tab(i) })
+                .collect();
+            ui.pills(&tabs);
+        }
+        let m = &mons[tab];
+        let section = self.section.get();
+        let sections = [(Section::Picture, "Picture"), (Section::Modes, "Modes and input"), (Section::Power, "Power")];
+        let sections: Vec<Pill> = sections
+            .iter()
+            .map(|&(s, label)| Pill { label, selected: s == section, enabled: true, hit: Hit::Section(s) })
+            .collect();
+        ui.segments(&sections);
 
-            if expanded {
-                let tab = self.tab.get().min(mons.len() - 1);
-                if mons.len() > 1 {
-                    let mut x = PAD;
-                    for (i, m) in mons.iter().enumerate() {
-                        let tw = (m.name.chars().count() as f32 * 7.5 + 28.0).max(64.0);
-                        let r = Rect::new(x, y, tw, 28.0);
-                        let sel = i == tab;
-                        draw(&|p| {
-                            p.fill(r, 14.0, if sel { t.accent } else { t.hover });
-                            p.text(&m.name, r, &g.small_center, if sel { t.on_accent } else { t.text });
-                        });
-                        items.push((r, Hit::Tab(i)));
-                        x += tw + 8.0;
-                    }
-                    y += 38.0;
-                }
-                let m = &mons[tab];
+        match section {
+            Section::Picture => {
                 for s in MORE_SETTINGS {
+                    let y = ui.y;
                     let v = m.values.get(&s).copied();
                     let enabled = m.usable() && v.is_some();
-                    draw(&|p| {
-                        p.text(s.label(), Rect::new(PAD, y, 200.0, 20.0), &g.small, t.text2);
-                        p.text(
-                            &v.map(|v| v.to_string()).unwrap_or_default(),
-                            Rect::new(w - PAD - 60.0, y, 60.0, 20.0),
-                            &g.small_right,
-                            t.text,
-                        );
-                    });
-                    y += 20.0;
-                    let track = Rect::new(PAD, y, inner, 28.0);
-                    draw(&|p| {
-                        slider(
-                            p,
-                            &t,
-                            track,
-                            v,
-                            s.range(),
-                            enabled,
-                            self.drag.get() == Some(Hit::Slider { mon: tab, setting: s }),
-                        )
-                    });
+                    ui.text(s.label(), Rect::new(PAD, y, 200.0, 20.0), &g.small, t.text2);
+                    let shown = v.map(|v| v.to_string()).unwrap_or_default();
+                    ui.text(&shown, Rect::new(WIDTH - PAD - 60.0, y, 60.0, 20.0), &g.small_right, t.text);
+                    let track = Rect::new(PAD, y + 20.0, INNER, 28.0);
+                    let active = self.drag.get() == Some(Hit::Slider { mon: tab, setting: s });
+                    ui.draw(|p| slider(p, &t, track, v, s.range(), enabled, active));
                     if enabled {
-                        items.push((track, Hit::Slider { mon: tab, setting: s }));
+                        ui.items.push((track, Hit::Slider { mon: tab, setting: s }));
                     }
-                    y += 32.0;
+                    ui.y = y + 52.0;
                 }
-                let muted = m.mute == Some(true);
-                let r = Rect::new(PAD, y, 112.0, 30.0);
-                draw(&|p| {
-                    p.fill(r, 6.0, t.hover);
-                    p.text(
-                        if muted { glyph::MUTE } else { glyph::VOLUME },
-                        Rect::new(r.x + 4.0, r.y, 26.0, r.h),
-                        &g.icon_small,
-                        t.text,
-                    );
-                    p.text(
-                        if muted { "Muted" } else { "Sound on" },
-                        Rect::new(r.x + 30.0, r.y, 80.0, r.h),
-                        &g.small,
-                        t.text,
-                    );
-                });
-                if m.usable() {
-                    items.push((r, Hit::Mute(tab)));
+                ui.switch_row("Mute", None, m.mute == Some(true), m.usable(), Action::MuteToggle(tab));
+            }
+            Section::Modes => {
+                for (c, title) in [
+                    (Choice::PictureMode, "Picture mode"),
+                    (Choice::ColorTone, "Colour tone"),
+                    (Choice::Input, "Input"),
+                ] {
+                    ui.heading(title);
+                    let items = app.choices(tab, c);
+                    let pills: Vec<Pill> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(k, it)| Pill {
+                            label: &it.label,
+                            selected: it.current,
+                            enabled: m.usable(),
+                            hit: Hit::Act(Action::Choose(tab, c, k)),
+                        })
+                        .collect();
+                    ui.pills(&pills);
+                    if c == Choice::PictureMode && items.len() <= 1 {
+                        ui.note("Other modes are locked (is Game Mode on?)", None);
+                    }
+                    if let (Choice::ColorTone, Some(cur)) = (c, &m.color_tone) {
+                        if !items.iter().any(|it| it.current) {
+                            ui.note(&format!("Now {} (set on the monitor)", display_choice(c, cur)), None);
+                        }
+                    }
                 }
-                let info = info_line(m);
-                draw(&|p| p.text(&info, Rect::new(PAD + 122.0, y, inner - 122.0, 30.0), &g.small_right, t.text2));
-                y += 40.0;
+            }
+            Section::Power => {
+                let state = match (m.online, m.power.as_deref()) {
+                    (Some(false), _) => "off or unreachable",
+                    (_, Some("powerOn")) => "on",
+                    (_, Some("powerOff")) => "off",
+                    (_, Some(other)) => other,
+                    _ => "unknown",
+                };
+                ui.note(&format!("Power: {state}"), None);
+                let on = m.power.as_deref() == Some("powerOn") && m.online != Some(false);
+                ui.pills(&[
+                    Pill { label: "Power on", selected: false, enabled: !on, hit: Hit::Act(Action::PowerOn(tab)) },
+                    Pill {
+                        label: "Power off",
+                        selected: false,
+                        enabled: m.usable(),
+                        hit: Hit::Act(Action::PowerOff(tab)),
+                    },
+                    Pill { label: "Restart", selected: false, enabled: m.usable(), hit: Hit::Act(Action::Reboot(tab)) },
+                ]);
+                ui.link_row("Pair this monitor again", Hit::Pair(tab));
             }
         }
-
-        // Update banner: icon, text and an optional button on the first row, an
-        // optional detail line under it.
-        if let Some(b) = app.updater.banner() {
-            let r = Rect::new(PAD, y, inner, if b.detail.is_some() { 60.0 } else { 44.0 });
-            let button = b.button.map(|label| {
-                let bw = if label.len() > 10 { 132.0 } else { 92.0 };
-                (label, Rect::new(r.right() - 7.0 - bw, y + 7.0, bw, 30.0))
-            });
-            let tx = PAD + 38.0;
-            let text_w = r.right() - 12.0 - tx - button.map_or(0.0, |(_, br)| br.w + 8.0);
-            let tone = if b.error { t.danger } else { t.accent };
-            draw(&|p| {
-                p.fill(r, 8.0, with_alpha(tone, 0.14));
-                p.text(b.icon, Rect::new(PAD + 10.0, y + 7.0, 24.0, 30.0), &g.icon_small, tone);
-                p.text(&b.text, Rect::new(tx, y + 7.0, text_w, 30.0), &g.small, t.text);
-                if let Some(d) = &b.detail {
-                    p.text(d, Rect::new(tx, y + 36.0, r.right() - 12.0 - tx, 18.0), &g.small, t.text2);
-                }
-                if let Some((label, br)) = button {
-                    p.fill(br, 6.0, t.accent);
-                    p.text(label, br, &g.small_center, t.on_accent);
-                }
-            });
-            if let Some((_, br)) = button {
-                items.push((br, Hit::Update));
-            }
-            y += r.h + 12.0;
-        }
-
-        // Footer
-        draw(&|p| p.fill(Rect::new(PAD, y, inner, 1.0), 0.0, t.divider));
-        y += 7.0;
-        let problem = app.hotkey_problem.borrow().clone();
-        let (status, color) = match problem {
-            Some(pr) => (format!("Hotkey problem: {pr}"), t.danger),
-            None => (
-                app.schedule_status()
-                    .unwrap_or_else(|| format!("Hotkeys: {} / {}", cfg.general.hotkey_up, cfg.general.hotkey_down)),
-                t.text2,
-            ),
-        };
-        draw(&|p| p.text(&status, Rect::new(PAD, y, inner - 40.0, 30.0), &g.small, color));
-        let gear = Rect::new(w - PAD - 30.0, y, 30.0, 30.0);
-        draw(&|p| p.text(glyph::SETTINGS, gear, &g.icon, t.text2));
-        items.push((gear, Hit::Gear));
-        y += 30.0 + 10.0;
-
-        Layout { items, height: y }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<(Rect, Hit)> {
@@ -568,22 +545,21 @@ impl Flyout {
                 }
                 app.set_value(mon, setting, self.slider_value(r, x, setting));
             }
-            Hit::Link => app.toggle_link(),
             Hit::More => {
                 self.expanded.set(!self.expanded.get());
                 self.relayout();
             }
             Hit::Tab(i) => {
                 self.tab.set(i);
-                self.invalidate();
+                self.relayout();
             }
-            Hit::Mute(i) => {
-                let m = app.mons.borrow().get(i).and_then(|m| m.mute).unwrap_or(false);
-                app.job(i, Job::Mute(!m));
+            Hit::Section(s) => {
+                self.section.set(s);
+                self.relayout();
             }
-            Hit::Gear => {
-                let p = cursor_pos();
-                app.show_menu(p.x, p.y);
+            Hit::Page(page) => {
+                self.page.set(page);
+                self.relayout();
             }
             Hit::Pair(i) => {
                 self.hide();
@@ -594,6 +570,7 @@ impl Flyout {
                 app.setup();
             }
             Hit::Update => app.updater.on_banner_click(app),
+            Hit::Act(a) => app.run_action(a),
         }
         self.invalidate();
     }
@@ -618,6 +595,9 @@ impl Flyout {
 
     fn on_wheel(&self, wp: WPARAM, lp: LPARAM) {
         let Some(app) = app() else { return };
+        if self.page.get() != Page::Main {
+            return;
+        }
         let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
         let acc = self.wheel.get() + delta;
         let notches = acc / 120;
@@ -634,7 +614,7 @@ impl Flyout {
             Some((_, Hit::Slider { mon, setting })) => {
                 let cur = app.mons.borrow().get(mon).and_then(|m| m.values.get(&setting).copied());
                 if let Some(c) = cur {
-                    app.set_value(mon, setting, c + notches as i64);
+                    app.set_value(mon, setting, c.saturating_add(notches as i64));
                 }
             }
             _ => app.adjust_all(Setting::Backlight, notches as i64),
@@ -645,6 +625,10 @@ impl Flyout {
         let Some(app) = app() else { return };
         let step = app.cfg.borrow().general.step.saturating_abs().max(1);
         match vk {
+            v if v == VK_ESCAPE.0 && self.page.get() != Page::Main => {
+                self.page.set(Page::Main);
+                self.relayout();
+            }
             v if v == VK_ESCAPE.0 => self.hide(),
             v if v == VK_UP.0 || v == VK_RIGHT.0 => app.adjust_all(Setting::Backlight, 1),
             v if v == VK_DOWN.0 || v == VK_LEFT.0 => app.adjust_all(Setting::Backlight, -1),
@@ -676,18 +660,331 @@ fn slider(p: &Painter, t: &Theme, r: Rect, v: Option<i64>, (lo, hi): (i64, i64),
     p.circle(tx, cy, if active { 7.0 } else { 5.5 }, t.accent);
 }
 
-fn info_line(m: &MonState) -> String {
-    let mut parts = Vec::new();
-    if let Some(pm) = &m.picture_mode {
-        parts.push(pm.clone());
+/// An on/off switch.
+fn switch(p: &Painter, t: &Theme, r: Rect, on: bool, enabled: bool) {
+    let a = if enabled { 1.0 } else { 0.4 };
+    let (cy, knob) = (r.y + r.h / 2.0, r.h / 2.0 - 4.0);
+    if on {
+        p.fill(r, r.h / 2.0, with_alpha(t.accent, a));
+        p.circle(r.right() - r.h / 2.0, cy, knob, t.on_accent);
+    } else {
+        p.fill(r, r.h / 2.0, with_alpha(t.track, a));
+        p.circle(r.x + r.h / 2.0, cy, knob, with_alpha(t.text2, a));
     }
-    if let Some(ct) = &m.color_tone {
-        parts.push(display_choice(Choice::ColorTone, ct));
+}
+
+/// A chip, segment or button.
+struct Pill<'s> {
+    label: &'s str,
+    selected: bool,
+    enabled: bool,
+    hit: Hit,
+}
+
+/// One pass of laying out (and, with a painter, drawing) a page. Each row
+/// advances `y`.
+struct Ui<'a> {
+    p: Option<&'a Painter<'a>>,
+    t: Theme,
+    g: &'a Gfx,
+    items: Vec<(Rect, Hit)>,
+    y: f32,
+}
+
+impl Ui<'_> {
+    fn draw(&self, f: impl FnOnce(&Painter)) {
+        if let Some(p) = self.p {
+            f(p)
+        }
     }
-    if let Some(i) = &m.input {
-        parts.push(i.clone());
+
+    fn text(&self, s: &str, r: Rect, f: &IDWriteTextFormat, c: D2D1_COLOR_F) {
+        self.draw(|p| p.text(s, r, f, c));
     }
-    parts.join(" · ")
+
+    fn divider(&mut self) {
+        let (y, c) = (self.y, self.t.divider);
+        self.draw(|p| p.fill(Rect::new(PAD, y, INNER, 1.0), 0.0, c));
+        self.y += 8.0;
+    }
+
+    /// A small grey heading over the rows below it.
+    fn heading(&mut self, s: &str) {
+        self.text(s, Rect::new(PAD, self.y, INNER, 20.0), &self.g.small, self.t.text2);
+        self.y += 22.0;
+    }
+
+    /// One line of small text, grey unless a colour is given.
+    fn note(&mut self, s: &str, color: Option<D2D1_COLOR_F>) {
+        self.text(s, Rect::new(PAD, self.y, INNER, 18.0), &self.g.small, color.unwrap_or(self.t.text2));
+        self.y += 22.0;
+    }
+
+    /// The header of a sub-page: a back arrow and the title, both leading back.
+    fn sub_header(&mut self, title: &str) {
+        let (y, t, g) = (self.y, self.t, self.g);
+        self.draw(|p| {
+            p.text(glyph::BACK, Rect::new(PAD - 6.0, y, 28.0, 28.0), &g.icon_small, t.text);
+            p.text(title, Rect::new(PAD + 26.0, y, 200.0, 28.0), &g.title, t.text);
+        });
+        self.items.push((Rect::new(PAD - 8.0, y, 160.0, 28.0), Hit::Page(Page::Main)));
+        self.y += 40.0;
+    }
+
+    /// A label (and an optional grey second line) with a switch at the right. The
+    /// whole row toggles.
+    fn switch_row(&mut self, label: &str, sub: Option<&str>, on: bool, enabled: bool, act: Action) {
+        let (y, t, g) = (self.y, self.t, self.g);
+        let h = if sub.is_some() { 48.0 } else { 36.0 };
+        let sw = Rect::new(PAD + INNER - 40.0, y + 8.0, 40.0, 20.0);
+        let text_w = INNER - 52.0;
+        self.draw(|p| {
+            p.text(label, Rect::new(PAD, y + 4.0, text_w, 28.0), &g.text, if enabled { t.text } else { t.text2 });
+            if let Some(sub) = sub {
+                p.text(sub, Rect::new(PAD, y + 28.0, text_w, 18.0), &g.small, t.text2);
+            }
+            switch(p, &t, sw, on, enabled);
+        });
+        if enabled {
+            self.items.push((Rect::new(PAD - 6.0, y, INNER + 12.0, h), Hit::Act(act)));
+        }
+        self.y += h + 4.0;
+    }
+
+    /// One accent-coloured button.
+    fn primary(&mut self, label: &str, hit: Hit) {
+        let (t, g, y) = (self.t, self.g, self.y);
+        let r = Rect::new(PAD, y, g.text_width(label, &g.small_center) + 32.0, 32.0);
+        self.draw(|p| {
+            p.fill(r, 16.0, t.accent);
+            p.text(label, r, &g.small_center, t.on_accent);
+        });
+        self.items.push((r, hit));
+        self.y += 44.0;
+    }
+
+    /// Pills from left to right, wrapping onto new rows. The selected one is
+    /// filled with the accent colour.
+    fn pills(&mut self, pills: &[Pill]) {
+        let (t, g) = (self.t, self.g);
+        let (mut x, mut y) = (PAD, self.y);
+        for pill in pills {
+            let w = (g.text_width(pill.label, &g.small_center) + 26.0).min(INNER);
+            if x > PAD && x + w > PAD + INNER {
+                x = PAD;
+                y += 36.0;
+            }
+            let r = Rect::new(x, y, w, 28.0);
+            let (bg, fg) = match (pill.selected, pill.enabled) {
+                (true, _) => (t.accent, t.on_accent),
+                (false, true) => (t.hover, t.text),
+                (false, false) => (with_alpha(t.hover, 0.4), t.text2),
+            };
+            self.draw(|p| {
+                p.fill(r, 14.0, bg);
+                p.text(pill.label, r, &g.small_center, fg);
+            });
+            if pill.enabled && !pill.selected {
+                self.items.push((r, pill.hit));
+            }
+            x += w + 8.0;
+        }
+        self.y = y + 28.0 + 10.0;
+    }
+
+    /// Equal-width segments filling the row, one of them selected.
+    fn segments(&mut self, segs: &[Pill]) {
+        let (t, g, y) = (self.t, self.g, self.y);
+        let w = INNER / segs.len().max(1) as f32;
+        let bar = Rect::new(PAD, y, INNER, 30.0);
+        self.draw(|p| p.fill(bar, 8.0, t.hover));
+        for (k, seg) in segs.iter().enumerate() {
+            let r = Rect::new(PAD + k as f32 * w + 2.0, y + 2.0, w - 4.0, 26.0);
+            self.draw(|p| {
+                if seg.selected {
+                    p.fill(r, 6.0, t.accent);
+                }
+                p.text(seg.label, r, &g.small_center, if seg.selected { t.on_accent } else { t.text });
+            });
+            if !seg.selected {
+                self.items.push((r, seg.hit));
+            }
+        }
+        self.y += 30.0 + 12.0;
+    }
+
+    /// A row that leads somewhere else.
+    fn link_row(&mut self, label: &str, hit: Hit) {
+        let (y, t, g) = (self.y, self.t, self.g);
+        self.draw(|p| {
+            p.text(label, Rect::new(PAD, y, INNER - 30.0, 32.0), &g.text, t.text);
+            p.text(glyph::CHEVRON_RIGHT, Rect::new(PAD + INNER - 24.0, y, 24.0, 32.0), &g.icon_small, t.text2);
+        });
+        self.items.push((Rect::new(PAD - 6.0, y, INNER + 12.0, 32.0), hit));
+        self.y += 36.0;
+    }
+}
+
+fn settings_page(app: &App, ui: &mut Ui) {
+    ui.sub_header("Settings");
+    let cfg = app.cfg.borrow().clone();
+    let monitors = app.mons.borrow().len();
+
+    ui.switch_row("Start with Windows", None, autostart::get().is_some(), true, Action::Autostart);
+    let has_schedule = !cfg.schedule.entries.is_empty();
+    let schedule =
+        if has_schedule { app.schedule_status() } else { Some("Add entries in the config file to use it".into()) };
+    let on = cfg.schedule.enabled && has_schedule;
+    ui.switch_row("Schedule", schedule.as_deref(), on, has_schedule, Action::ToggleSchedule);
+    if on {
+        let pill = if app.schedule_paused() {
+            Pill {
+                label: "Resume the schedule now",
+                selected: false,
+                enabled: true,
+                hit: Hit::Act(Action::ResumeSchedule),
+            }
+        } else {
+            Pill {
+                label: "Pause until the next entry",
+                selected: false,
+                enabled: true,
+                hit: Hit::Act(Action::PauseSchedule),
+            }
+        };
+        ui.pills(&[pill]);
+    }
+
+    ui.heading("Turn the monitors off and on with the PC");
+    let f = cfg.general.follow_power;
+    let follow =
+        [(FollowPower::Off, "Never"), (FollowPower::Sleep, "Sleep"), (FollowPower::Display, "Sleep and display")];
+    let follow: Vec<Pill> = follow
+        .iter()
+        .map(|&(v, label)| Pill { label, selected: f == v, enabled: true, hit: Hit::Act(Action::Follow(v)) })
+        .collect();
+    ui.segments(&follow);
+    if monitors > 1 {
+        ui.heading("All monitors");
+        ui.pills(&[
+            Pill { label: "Power on", selected: false, enabled: true, hit: Hit::Act(Action::AllOn) },
+            Pill { label: "Power off", selected: false, enabled: true, hit: Hit::Act(Action::AllOff) },
+        ]);
+    }
+
+    ui.divider();
+    ui.switch_row(
+        "Check for updates",
+        Some("Twice a day, from GitHub"),
+        cfg.general.check_updates,
+        true,
+        Action::ToggleCheckUpdates,
+    );
+    ui.heading("Release channel");
+    let ch = cfg.general.update_channel;
+    let channels = [(Channel::Stable, "Stable"), (Channel::Beta, "Beta")];
+    let channels: Vec<Pill> = channels
+        .iter()
+        .map(|&(c, label)| Pill { label, selected: ch == c, enabled: true, hit: Hit::Act(Action::Channel(c)) })
+        .collect();
+    ui.segments(&channels);
+    ui.note(
+        match ch {
+            Channel::Stable => "Finished releases only.",
+            Channel::Beta => "Pre-releases too: new features sooner, less tested.",
+        },
+        None,
+    );
+    ui.pills(&[
+        Pill { label: "Check now", selected: false, enabled: !app.updater.busy(), hit: Hit::Act(Action::CheckUpdates) },
+        Pill { label: "Release notes", selected: false, enabled: true, hit: Hit::Act(Action::ReleaseNotes) },
+    ]);
+
+    ui.divider();
+    ui.pills(&[
+        Pill { label: "Refresh monitors", selected: false, enabled: monitors > 0, hit: Hit::Act(Action::Refresh) },
+        Pill { label: "Config file", selected: false, enabled: true, hit: Hit::Act(Action::OpenConfig) },
+        Pill { label: "Log", selected: false, enabled: true, hit: Hit::Act(Action::OpenLog) },
+    ]);
+    ui.link_row("Find and pair monitors", Hit::Setup);
+    ui.link_row("About tizenctl", Hit::Page(Page::About));
+}
+
+fn about_page(app: &App, ui: &mut Ui) {
+    ui.sub_header("About");
+    let (t, g) = (ui.t, ui.g);
+    let channel = app.cfg.borrow().general.update_channel;
+    ui.text("tizenctl", Rect::new(PAD, ui.y, INNER, 26.0), &g.title, t.text);
+    ui.y += 28.0;
+    ui.note(&format!("Version {VERSION}, {} channel", channel.name()), None);
+    ui.note("Real backlight control for Samsung Tizen monitors.", Some(t.text));
+    ui.y += 4.0;
+    ui.note(&app.updater.state_text(), Some(t.text));
+    ui.pills(&[
+        Pill { label: "Check now", selected: false, enabled: !app.updater.busy(), hit: Hit::Act(Action::CheckUpdates) },
+        Pill { label: "Release notes", selected: false, enabled: true, hit: Hit::Act(Action::ReleaseNotes) },
+        Pill { label: "GitHub", selected: false, enabled: true, hit: Hit::Act(Action::Website) },
+    ]);
+    ui.note("Settings file: %APPDATA%\\tizenctl\\config.toml", None);
+    ui.note("MIT licence", None);
+}
+
+/// The update banner: icon, text and an optional button on the first row, an
+/// optional detail line under it.
+fn update_banner(app: &App, ui: &mut Ui) {
+    let Some(b) = app.updater.banner() else { return };
+    let (t, g, y) = (ui.t, ui.g, ui.y);
+    let r = Rect::new(PAD, y, INNER, if b.detail.is_some() { 60.0 } else { 44.0 });
+    let button = b.button.map(|label| {
+        let bw = g.text_width(label, &g.small_center) + 28.0;
+        (label, Rect::new(r.right() - 7.0 - bw, y + 7.0, bw, 30.0))
+    });
+    let tx = PAD + 38.0;
+    let text_w = r.right() - 12.0 - tx - button.map_or(0.0, |(_, br)| br.w + 8.0);
+    let tone = if b.error { t.danger } else { t.accent };
+    ui.draw(|p| {
+        p.fill(r, 8.0, with_alpha(tone, 0.14));
+        p.text(b.icon, Rect::new(PAD + 10.0, y + 7.0, 24.0, 30.0), &g.icon_small, tone);
+        p.text(&b.text, Rect::new(tx, y + 7.0, text_w, 30.0), &g.small, t.text);
+        if let Some(d) = &b.detail {
+            p.text(d, Rect::new(tx, y + 36.0, r.right() - 12.0 - tx, 18.0), &g.small, t.text2);
+        }
+        if let Some((label, br)) = button {
+            p.fill(br, 6.0, t.accent);
+            p.text(label, br, &g.small_center, t.on_accent);
+        }
+    });
+    if let Some((_, br)) = button {
+        ui.items.push((br, Hit::Update));
+    }
+    ui.y += r.h + 12.0;
+}
+
+/// Status on the left (hotkey problem, schedule or hotkeys), the settings gear on the right.
+fn footer(app: &App, ui: &mut Ui) {
+    let (t, g) = (ui.t, ui.g);
+    ui.divider();
+    let y = ui.y;
+    let cfg = app.cfg.borrow();
+    let (status, color) = match app.hotkey_problem.borrow().clone() {
+        Some(pr) => (format!("Hotkey problem: {pr}"), t.danger),
+        None => (
+            app.schedule_status().unwrap_or_else(|| {
+                let (up, down) = (cfg.general.hotkey_up.trim(), cfg.general.hotkey_down.trim());
+                if up.is_empty() && down.is_empty() {
+                    "Hotkeys off".to_string()
+                } else {
+                    format!("Hotkeys: {up} / {down}")
+                }
+            }),
+            t.text2,
+        ),
+    };
+    ui.text(&status, Rect::new(PAD, y, INNER - 40.0, 30.0), &g.small, color);
+    let gear = Rect::new(WIDTH - PAD - 30.0, y, 30.0, 30.0);
+    ui.text(glyph::SETTINGS, gear, &g.icon, t.text2);
+    ui.items.push((gear, Hit::Page(Page::Settings)));
+    ui.y += 40.0;
 }
 
 pub extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

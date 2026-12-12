@@ -38,7 +38,13 @@ fn main() {
         }
 
         // Single instance: a second launch just opens the existing flyout.
-        let _mutex = CreateMutexW(None, true, w!("Local\\tizenctl-tray-instance"));
+        // TIZENCTL_TRAY_INSTANCE=<name> starts a separate one, for trying a
+        // development build next to the installed app (give it its own APPDATA).
+        let instance = match std::env::var("TIZENCTL_TRAY_INSTANCE") {
+            Ok(name) => format!("Local\\tizenctl-tray-instance-{name}"),
+            Err(_) => "Local\\tizenctl-tray-instance".to_string(),
+        };
+        let _mutex = CreateMutexW(None, true, &windows::core::HSTRING::from(instance));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(app::MAIN_CLASS, None) {
                 let _ = PostMessageW(Some(h), app::WM_APP_SHOW, WPARAM(0), LPARAM(0));

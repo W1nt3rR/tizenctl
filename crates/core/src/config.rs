@@ -35,6 +35,37 @@ pub enum FollowPower {
     Display,
 }
 
+/// Which releases updates come from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Channel {
+    /// Final releases only.
+    #[default]
+    Stable,
+    /// Pre-releases (`vX.Y.Z-beta.N`) too: whichever release is newest.
+    Beta,
+}
+
+impl Channel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Beta => "beta",
+        }
+    }
+}
+
+impl std::str::FromStr for Channel {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Channel, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "stable" => Ok(Channel::Stable),
+            "beta" => Ok(Channel::Beta),
+            _ => Err(format!("unknown update channel {s:?} (stable or beta)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct General {
@@ -54,6 +85,8 @@ pub struct General {
     pub longitude: Option<f64>,
     /// Let the tray app look for a new release now and then (GitHub, twice a day).
     pub check_updates: bool,
+    /// `stable` (final releases) or `beta` (pre-releases too).
+    pub update_channel: Channel,
 }
 
 impl Default for General {
@@ -69,6 +102,7 @@ impl Default for General {
             latitude: None,
             longitude: None,
             check_updates: true,
+            update_channel: Channel::Stable,
         }
     }
 }

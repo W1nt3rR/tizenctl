@@ -11,6 +11,7 @@
 //! The asset names come from `.github/workflows/build.yml`; renaming them there
 //! breaks updating for every installed copy.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
@@ -30,6 +31,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP};
 
+pub use crate::config::Channel;
 use crate::error::{Error, Result};
 use crate::transport::parse_fingerprint;
 use crate::{registry, web};
@@ -42,8 +44,10 @@ macro_rules! repo {
 
 /// Where releases are published.
 pub const REPO: &str = repo!();
+pub const PROJECT_PAGE: &str = concat!("https://github.com/", repo!());
 pub const RELEASES_PAGE: &str = concat!("https://github.com/", repo!(), "/releases");
 const LATEST_API: &str = concat!("https://api.github.com/repos/", repo!(), "/releases/latest");
+const RELEASES_API: &str = concat!("https://api.github.com/repos/", repo!(), "/releases?per_page=30");
 /// Every download must come from this repository's releases.
 const DOWNLOAD_PREFIX: &str = concat!("https://github.com/", repo!(), "/releases/download/");
 const SUMS: &str = "SHA256SUMS.txt";
@@ -61,37 +65,118 @@ pub const TRAY_WINDOW_CLASS: &str = "TizenCtlTrayMain";
 /// Posted to the tray app: its exe was replaced, start the new one and quit.
 pub const WM_TRAY_RESTART: u32 = WM_APP + 5;
 
-/// A release version. Releases are tagged plain `vX.Y.Z`.
+/// A release version: `X.Y.Z`, or `X.Y.Z-beta.N` (also `alpha.N`, `rc.N`) for a
+/// pre-release, which comes before `X.Y.Z` itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<Pre>,
+}
+
+/// The `beta.2` in `1.2.3-beta.2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Version(pub u64, pub u64, pub u64);
+pub struct Pre {
+    pub stage: Stage,
+    pub n: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Stage {
+    Alpha,
+    Beta,
+    Rc,
+}
 
 impl Version {
-    /// `1.2.3` or `v1.2.3`; pre-release or build suffixes are refused.
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Version {
+        Version { major, minor, patch, pre: None }
+    }
+
+    /// `1.2.3`, `v1.2.3` or `v1.2.3-beta.4`. Other suffixes are refused.
     pub fn parse(s: &str) -> Option<Version> {
         let s = s.strip_prefix('v').unwrap_or(s);
-        let mut parts = s.split('.');
-        let mut next = || {
-            parts.next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).and_then(|p| p.parse().ok())
+        let num = |p: &str| -> Option<u64> {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse().ok()
         };
-        let v = Version(next()?, next()?, next()?);
-        parts.next().is_none().then_some(v)
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (s, None),
+        };
+        let mut parts = core.split('.');
+        let (major, minor, patch) = (num(parts.next()?)?, num(parts.next()?)?, num(parts.next()?)?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => None,
+            Some(p) => {
+                let (stage, n) = p.split_once('.')?;
+                let stage = match stage {
+                    "alpha" => Stage::Alpha,
+                    "beta" => Stage::Beta,
+                    "rc" => Stage::Rc,
+                    _ => return None,
+                };
+                Some(Pre { stage, n: num(n)? })
+            }
+        };
+        Some(Version { major, minor, patch, pre })
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        self.pre.is_some()
     }
 
     /// The version of this build.
     pub fn current() -> Version {
-        Version::parse(env!("CARGO_PKG_VERSION")).expect("the workspace version is X.Y.Z")
+        Version::parse(env!("CARGO_PKG_VERSION")).expect("the workspace version is X.Y.Z or X.Y.Z-beta.N")
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| {
+            match (self.pre, other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(&b),
+            }
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        if let Some(p) = self.pre {
+            let stage = match p.stage {
+                Stage::Alpha => "alpha",
+                Stage::Beta => "beta",
+                Stage::Rc => "rc",
+            };
+            write!(f, "-{stage}.{}", p.n)?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Release {
     pub version: Version,
+    /// A pre-release (beta): its tag has a suffix, or GitHub marks it so.
+    pub prerelease: bool,
     /// The release page, with notes and downloads.
     pub page: String,
     pub assets: Vec<Asset>,
@@ -117,15 +202,30 @@ impl Release {
     }
 }
 
-/// The latest published release, newer than this build or not.
-pub fn latest() -> Result<Release> {
-    let r = web::get(
-        LATEST_API,
-        &[("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")],
-        TIMEOUT,
-    )?;
+/// The newest release on `channel`, newer than this build or not. Stable sees
+/// final releases only; beta sees pre-releases too and takes the newest of all,
+/// so a beta copy also gets the next final release.
+pub fn latest(channel: Channel) -> Result<Release> {
+    match channel {
+        Channel::Stable => {
+            let r = parse_release(&github(LATEST_API)?)?;
+            if r.prerelease {
+                return Err(Error::Other(format!("GitHub's latest release, {}, is a pre-release", r.version)));
+            }
+            Ok(r)
+        }
+        Channel::Beta => parse_releases(&github(RELEASES_API)?)?
+            .into_iter()
+            .max_by(|a, b| a.version.cmp(&b.version))
+            .ok_or_else(|| Error::Other(format!("no published release found at github.com/{REPO}"))),
+    }
+}
+
+fn github(url: &str) -> Result<String> {
+    let r =
+        web::get(url, &[("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")], TIMEOUT)?;
     match r.status {
-        200 => parse_release(&r.text(MAX_TEXT)?),
+        200 => r.text(MAX_TEXT),
         404 => Err(Error::Other(format!("no published release found at github.com/{REPO}"))),
         403 | 429 => {
             Err(Error::Other("GitHub's rate limit for update checks was reached; try again in an hour".into()))
@@ -134,34 +234,48 @@ pub fn latest() -> Result<Release> {
     }
 }
 
-/// Reads GitHub's "latest release" JSON. Assets hosted anywhere but this
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Reads one release from GitHub's JSON. Assets hosted anywhere but this
 /// repository's release downloads are ignored.
 pub fn parse_release(json: &str) -> Result<Release> {
-    #[derive(Deserialize)]
-    struct Gh {
-        tag_name: String,
-        #[serde(default)]
-        html_url: String,
-        #[serde(default)]
-        draft: bool,
-        #[serde(default)]
-        prerelease: bool,
-        #[serde(default)]
-        assets: Vec<GhAsset>,
-    }
-    #[derive(Deserialize)]
-    struct GhAsset {
-        name: String,
-        browser_download_url: String,
-        #[serde(default)]
-        size: u64,
-    }
-    let gh: Gh = serde_json::from_str(json).map_err(|e| Error::Other(format!("unexpected answer from GitHub: {e}")))?;
-    if gh.draft || gh.prerelease {
-        return Err(Error::Other(format!("{} is not a final release", gh.tag_name)));
+    let gh: GhRelease =
+        serde_json::from_str(json).map_err(|e| Error::Other(format!("unexpected answer from GitHub: {e}")))?;
+    release_from(gh)
+}
+
+/// Reads GitHub's list of releases: every published one with a version tag.
+pub fn parse_releases(json: &str) -> Result<Vec<Release>> {
+    let list: Vec<GhRelease> =
+        serde_json::from_str(json).map_err(|e| Error::Other(format!("unexpected answer from GitHub: {e}")))?;
+    Ok(list.into_iter().filter_map(|gh| release_from(gh).ok()).collect())
+}
+
+fn release_from(gh: GhRelease) -> Result<Release> {
+    if gh.draft {
+        return Err(Error::Other(format!("{} is a draft", gh.tag_name)));
     }
     let version = Version::parse(&gh.tag_name)
-        .ok_or_else(|| Error::Other(format!("the latest release's tag {:?} is not vX.Y.Z", gh.tag_name)))?;
+        .ok_or_else(|| Error::Other(format!("the release tag {:?} is not vX.Y.Z or vX.Y.Z-beta.N", gh.tag_name)))?;
     let page = if gh.html_url.starts_with(RELEASES_PAGE) { gh.html_url } else { RELEASES_PAGE.to_string() };
     let assets = gh
         .assets
@@ -169,7 +283,7 @@ pub fn parse_release(json: &str) -> Result<Release> {
         .filter(|a| a.browser_download_url.starts_with(DOWNLOAD_PREFIX))
         .map(|a| Asset { name: a.name, url: a.browser_download_url, size: a.size })
         .collect();
-    Ok(Release { version, page, assets })
+    Ok(Release { version, prerelease: gh.prerelease || version.is_prerelease(), page, assets })
 }
 
 /// `SHA256SUMS.txt`: `<hex>  <file name>` per line.
@@ -477,15 +591,37 @@ mod tests {
 
     #[test]
     fn versions() {
-        assert_eq!(Version::parse("v0.1.1"), Some(Version(0, 1, 1)));
-        assert_eq!(Version::parse("10.20.30"), Some(Version(10, 20, 30)));
-        for bad in ["", "v", "1.2", "1.2.3.4", "1.2.3-rc1", "v1..3", "1.2.x", "+1.2.3"] {
+        assert_eq!(Version::parse("v0.1.1"), Some(Version::new(0, 1, 1)));
+        assert_eq!(Version::parse("10.20.30"), Some(Version::new(10, 20, 30)));
+        let beta = Version::parse("v0.3.0-beta.2").unwrap();
+        assert_eq!(beta.pre, Some(Pre { stage: Stage::Beta, n: 2 }));
+        assert!(beta.is_prerelease());
+        for bad in ["", "v", "1.2", "1.2.3.4", "1.2.3-rc1", "1.2.3-beta", "1.2.3-dev.1", "v1..3", "1.2.x", "+1.2.3"] {
             assert_eq!(Version::parse(bad), None, "{bad}");
         }
-        assert!(Version(0, 10, 0) > Version(0, 9, 9));
-        assert!(Version(1, 0, 0) > Version(0, 99, 99));
-        assert_eq!(Version(1, 2, 3).to_string(), "1.2.3");
+        for s in ["1.2.3", "0.3.0-alpha.1", "0.3.0-beta.12", "2.0.0-rc.3"] {
+            assert_eq!(Version::parse(s).unwrap().to_string(), s);
+        }
         assert_eq!(Version::current().to_string(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn prereleases_come_before_their_release() {
+        let order = [
+            "0.2.2",
+            "0.3.0-alpha.1",
+            "0.3.0-beta.1",
+            "0.3.0-beta.2",
+            "0.3.0-beta.10",
+            "0.3.0-rc.1",
+            "0.3.0",
+            "0.3.1-beta.1",
+            "0.10.0",
+        ];
+        let versions: Vec<Version> = order.iter().map(|s| Version::parse(s).unwrap()).collect();
+        for pair in versions.windows(2) {
+            assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
+        }
     }
 
     fn release_json(tag: &str, url_prefix: &str) -> String {
@@ -500,8 +636,9 @@ mod tests {
     #[test]
     fn release_from_github_json() {
         let r = parse_release(&release_json("v9.8.7", DOWNLOAD_PREFIX)).unwrap();
-        assert_eq!(r.version, Version(9, 8, 7));
+        assert_eq!(r.version, Version::new(9, 8, 7));
         assert!(r.is_newer());
+        assert!(!r.prerelease);
         assert_eq!(r.page, format!("{RELEASES_PAGE}/tag/v9.8.7"));
         assert_eq!(r.assets.len(), 2);
         assert_eq!(r.asset("tizenctl.exe").unwrap().size, 1000);
@@ -512,10 +649,29 @@ mod tests {
         assert!(r.assets.is_empty());
 
         assert!(parse_release(&release_json("v1.2.3-beta", DOWNLOAD_PREFIX)).is_err());
+        assert!(parse_release(&release_json("v1.2.3-beta.1", DOWNLOAD_PREFIX)).is_ok_and(|r| r.prerelease));
         assert!(parse_release(&release_json("v0.0.1", DOWNLOAD_PREFIX)).is_ok_and(|r| !r.is_newer()));
         let pre = release_json("v9.8.7", DOWNLOAD_PREFIX).replace(r#""prerelease":false"#, r#""prerelease":true"#);
-        assert!(parse_release(&pre).is_err());
+        assert!(parse_release(&pre).is_ok_and(|r| r.prerelease));
+        let draft = release_json("v9.8.7", DOWNLOAD_PREFIX).replace(r#""draft":false"#, r#""draft":true"#);
+        assert!(parse_release(&draft).is_err());
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
+    }
+
+    #[test]
+    fn release_list_skips_drafts_and_odd_tags() {
+        let list = format!(
+            "[{},{},{},{}]",
+            release_json("v0.3.0-beta.1", DOWNLOAD_PREFIX),
+            release_json("v0.4.0", DOWNLOAD_PREFIX).replace(r#""draft":false"#, r#""draft":true"#),
+            release_json("nightly", DOWNLOAD_PREFIX),
+            release_json("v0.2.2", DOWNLOAD_PREFIX),
+        );
+        let releases = parse_releases(&list).unwrap();
+        let tags: Vec<String> = releases.iter().map(|r| r.version.to_string()).collect();
+        assert_eq!(tags, ["0.3.0-beta.1", "0.2.2"]);
+        let newest = releases.iter().max_by(|a, b| a.version.cmp(&b.version)).unwrap();
+        assert!(newest.prerelease);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
-use tizen_core::config::{self, Config, FollowPower};
+use tizen_core::config::{self, Channel, Config, FollowPower};
 use tizen_core::discovery::{self, Found, Sweep};
 use tizen_core::probe::display_choice;
 use tizen_core::schedule::Runner;
@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::flyout::Flyout;
+use crate::flyout::{Flyout, Page};
 use crate::gfx::Gfx;
 use crate::osd::Osd;
 use crate::theme::Theme;
@@ -86,9 +86,13 @@ impl MonState {
     }
 }
 
-#[derive(Debug, Clone)]
-enum MenuAction {
+/// Something the user can do, from the menu or the panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
     Open,
+    Settings,
+    About,
+    Quit,
     Refresh,
     ToggleLink,
     ToggleSchedule,
@@ -99,7 +103,6 @@ enum MenuAction {
     Setup,
     OpenConfig,
     OpenLog,
-    Quit,
     AllOn,
     AllOff,
     PowerOn(usize),
@@ -107,11 +110,21 @@ enum MenuAction {
     Reboot(usize),
     MuteToggle(usize),
     Repair(usize),
-    Choose(usize, Choice, String),
+    /// Monitor, what, index into [`App::choices`].
+    Choose(usize, Choice, usize),
     Update,
     CheckUpdates,
     ToggleCheckUpdates,
+    Channel(Channel),
     ReleaseNotes,
+    Website,
+}
+
+/// One value offered for a [`Choice`] in the panel.
+pub struct ChoiceItem {
+    pub value: String,
+    pub label: String,
+    pub current: bool,
 }
 
 /// What the balloon click should do.
@@ -145,7 +158,6 @@ pub struct App {
     discovery_interval: Cell<Duration>,
     discovering: Cell<bool>,
     pub hotkey_problem: RefCell<Option<String>>,
-    menu_actions: RefCell<HashMap<u32, MenuAction>>,
     balloon: Cell<BalloonAction>,
     pub updater: Updater,
 }
@@ -201,7 +213,6 @@ impl App {
             discovery_interval: Cell::new(DISCOVERY_MIN),
             discovering: Cell::new(false),
             hotkey_problem: RefCell::new(None),
-            menu_actions: RefCell::new(HashMap::new()),
             balloon: Cell::new(BalloonAction::None),
             updater: Updater::default(),
         }));
@@ -709,6 +720,13 @@ impl App {
         self.flyout.invalidate();
     }
 
+    /// A manual change paused the schedule for some monitor.
+    pub fn schedule_paused(&self) -> bool {
+        let now = chrono::Local::now().timestamp();
+        let runner = self.runner.borrow();
+        self.mons.borrow().iter().any(|m| runner.is_paused(&m.name, now))
+    }
+
     pub fn schedule_status(&self) -> Option<String> {
         let cfg = self.cfg.borrow();
         if cfg.schedule.entries.is_empty() {
@@ -873,230 +891,102 @@ impl App {
 
     // ---------- menu ----------
 
+    /// The right-click menu. Kept short on purpose: everything else is in the panel.
     pub fn show_menu(&self, x: i32, y: i32) {
         self.flyout.hide();
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
-        let mut actions: HashMap<u32, MenuAction> = HashMap::new();
-        let mut next_id = 100u32;
-        let mut add = |m: HMENU, text: &str, action: MenuAction, checked: bool, enabled: bool| {
-            let id = next_id;
-            next_id += 1;
-            actions.insert(id, action);
-            let mut flags = MF_STRING;
-            if checked {
-                flags |= MF_CHECKED;
-            }
-            if !enabled {
-                flags |= MF_GRAYED;
-            }
+        let mut actions: Vec<Action> = Vec::new();
+        let mut add = |text: &str, action: Action| {
+            actions.push(action);
             let t = wide(text);
             unsafe {
-                let _ = AppendMenuW(m, flags, id as usize, PCWSTR(t.as_ptr()));
-            }
-            id
-        };
-        let sep = |m: HMENU| unsafe {
-            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        };
-        let sub = |parent: HMENU, text: &str, child: HMENU, enabled: bool| {
-            let t = wide(text);
-            let mut flags = MF_POPUP;
-            if !enabled {
-                flags |= MF_GRAYED;
-            }
-            unsafe {
-                let _ = AppendMenuW(parent, flags, child.0 as usize, PCWSTR(t.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, actions.len(), PCWSTR(t.as_ptr()));
             }
         };
-
-        let open_id = add(menu, "Open", MenuAction::Open, false, true);
+        add("Open", Action::Open);
         if let (Some(v), false) = (self.updater.available(), self.updater.busy()) {
-            add(menu, &format!("Update to {v} and restart"), MenuAction::Update, false, true);
+            add(&format!("Update to {v} and restart"), Action::Update);
         }
-        sep(menu);
-
-        let cfg = self.cfg.borrow().clone();
-        let mons = self.mons.borrow().clone();
-        for (i, (m, st)) in cfg.monitors.iter().zip(mons.iter()).enumerate() {
-            let Ok(mm) = (unsafe { CreatePopupMenu() }) else { continue };
-            let usable = st.usable();
-            let on = st.power.as_deref() == Some("powerOn") && st.online != Some(false);
-            add(mm, "Power on", MenuAction::PowerOn(i), false, !on);
-            add(mm, "Power off", MenuAction::PowerOff(i), false, usable);
-            add(mm, "Restart", MenuAction::Reboot(i), false, usable);
-            sep(mm);
-
-            // Input
-            if let Ok(im) = unsafe { CreatePopupMenu() } {
-                for inp in m.inputs_or_default() {
-                    let cur = st.input.as_deref().is_some_and(|c| same_name(c, &inp));
-                    add(im, &inp, MenuAction::Choose(i, Choice::Input, inp.clone()), cur, usable);
-                }
-                sub(
-                    mm,
-                    &format!("Input{}", st.input.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()),
-                    im,
-                    usable,
-                );
+        add("Settings", Action::Settings);
+        add("About", Action::About);
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        add("Exit", Action::Quit);
+        unsafe {
+            let _ = SetMenuDefaultItem(menu, 1, 0);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0, x, y, self.hwnd, None);
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+            if let Some(a) = (cmd.0 as usize).checked_sub(1).and_then(|i| actions.get(i)) {
+                self.run_action(*a);
             }
-            // Picture mode
-            if let Ok(pm) = unsafe { CreatePopupMenu() } {
+        }
+    }
+
+    /// What the panel offers for `c` on monitor `i`, marking the current value.
+    pub fn choices(&self, i: usize, c: Choice) -> Vec<ChoiceItem> {
+        let cfg = self.cfg.borrow();
+        let mons = self.mons.borrow();
+        let (Some(m), Some(st)) = (cfg.monitors.get(i), mons.get(i)) else { return Vec::new() };
+        let item = |value: String, label: String, current: bool| ChoiceItem { value, label, current };
+        match c {
+            Choice::Input => m
+                .inputs_or_default()
+                .into_iter()
+                .map(|v| {
+                    let current = st.input.as_deref().is_some_and(|c| same_name(c, &v));
+                    item(v.clone(), v, current)
+                })
+                .collect(),
+            Choice::PictureMode => {
                 let mut modes = m.picture_modes.clone();
                 if let Some(c) = &st.picture_mode {
-                    if !modes.iter().any(|x| x == c) {
+                    if !modes.contains(c) {
                         modes.insert(0, c.clone());
                     }
                 }
-                for mode in &modes {
-                    let cur = st.picture_mode.as_deref() == Some(mode.as_str());
-                    add(pm, mode, MenuAction::Choose(i, Choice::PictureMode, mode.clone()), cur, usable);
-                }
-                if modes.len() <= 1 {
-                    add(pm, "Other modes are locked (Game Mode on?)", MenuAction::Open, false, false);
-                }
-                sub(
-                    mm,
-                    &format!(
-                        "Picture mode{}",
-                        st.picture_mode.as_deref().map(|v| format!("  ({v})")).unwrap_or_default()
-                    ),
-                    pm,
-                    usable,
-                );
+                modes
+                    .into_iter()
+                    .map(|v| {
+                        let current = st.picture_mode.as_deref() == Some(v.as_str());
+                        item(v.clone(), v, current)
+                    })
+                    .collect()
             }
-            // Colour tone
-            if let Ok(tm) = unsafe { CreatePopupMenu() } {
+            Choice::ColorTone => {
                 let tones: Vec<String> = if m.color_tones.is_empty() {
                     DEFAULT_COLOR_TONES.iter().map(|s| s.to_string()).collect()
                 } else {
                     m.color_tones.clone()
                 };
-                let cur = st.color_tone.clone();
-                if let Some(c) = &cur {
-                    if !tones.contains(c) {
-                        add(
-                            tm,
-                            &format!("{} (set on the monitor)", display_choice(Choice::ColorTone, c)),
-                            MenuAction::Open,
-                            true,
-                            false,
-                        );
-                    }
-                }
-                for t in &tones {
-                    add(
-                        tm,
-                        &display_choice(Choice::ColorTone, t),
-                        MenuAction::Choose(i, Choice::ColorTone, t.clone()),
-                        cur.as_deref() == Some(t.as_str()),
-                        usable,
-                    );
-                }
-                sub(mm, "Colour tone", tm, usable);
+                tones
+                    .into_iter()
+                    .map(|v| {
+                        let current = st.color_tone.as_deref() == Some(v.as_str());
+                        item(v.clone(), display_choice(Choice::ColorTone, &v), current)
+                    })
+                    .collect()
             }
-            add(mm, "Mute", MenuAction::MuteToggle(i), st.mute == Some(true), usable);
-            sep(mm);
-            add(mm, "Pair again…", MenuAction::Repair(i), false, true);
-
-            let label = if st.needs_pair {
-                format!("{}  (not paired)", m.name)
-            } else if st.online == Some(false) {
-                format!("{}  (offline)", m.name)
-            } else {
-                m.name.clone()
-            };
-            sub(menu, &label, mm, true);
-        }
-        if cfg.monitors.len() > 1 {
-            if let Ok(am) = unsafe { CreatePopupMenu() } {
-                add(am, "Power on", MenuAction::AllOn, false, true);
-                add(am, "Power off", MenuAction::AllOff, false, true);
-                sub(menu, "All monitors", am, true);
-            }
-        }
-        add(menu, "Link brightness sliders", MenuAction::ToggleLink, cfg.general.link, true);
-        add(menu, "Refresh", MenuAction::Refresh, false, !cfg.monitors.is_empty());
-        sep(menu);
-
-        let has_sched = !cfg.schedule.entries.is_empty();
-        add(
-            menu,
-            if has_sched { "Schedule" } else { "Schedule (add entries in the config file)" },
-            MenuAction::ToggleSchedule,
-            cfg.schedule.enabled && has_sched,
-            has_sched,
-        );
-        if has_sched && cfg.schedule.enabled {
-            let now = chrono::Local::now().timestamp();
-            let any_paused = mons.iter().any(|m| self.runner.borrow().is_paused(&m.name, now));
-            if any_paused {
-                add(menu, "Resume schedule now", MenuAction::ResumeSchedule, false, true);
-            } else {
-                add(menu, "Pause schedule until next entry", MenuAction::PauseSchedule, false, true);
-            }
-        }
-        if let Ok(fm) = unsafe { CreatePopupMenu() } {
-            let f = cfg.general.follow_power;
-            add(fm, "Off", MenuAction::Follow(FollowPower::Off), f == FollowPower::Off, true);
-            add(
-                fm,
-                "When the PC sleeps and wakes",
-                MenuAction::Follow(FollowPower::Sleep),
-                f == FollowPower::Sleep,
-                true,
-            );
-            add(
-                fm,
-                "Also when Windows turns displays off",
-                MenuAction::Follow(FollowPower::Display),
-                f == FollowPower::Display,
-                true,
-            );
-            sub(menu, "Turn monitors off/on with the PC", fm, true);
-        }
-        add(menu, "Start with Windows", MenuAction::Autostart, autostart::get().is_some(), true);
-        sep(menu);
-        add(menu, "Set up monitors…", MenuAction::Setup, false, true);
-        add(menu, "Open config file", MenuAction::OpenConfig, false, true);
-        add(menu, "Open log", MenuAction::OpenLog, false, true);
-        if let Ok(um) = unsafe { CreatePopupMenu() } {
-            add(um, &self.updater.status(), MenuAction::Open, false, false);
-            add(um, "Check for updates now", MenuAction::CheckUpdates, false, !self.updater.busy());
-            add(um, "Check automatically", MenuAction::ToggleCheckUpdates, cfg.general.check_updates, true);
-            add(um, "Release notes", MenuAction::ReleaseNotes, false, true);
-            sub(menu, "Updates", um, true);
-        }
-        sep(menu);
-        add(menu, "Quit", MenuAction::Quit, false, true);
-
-        *self.menu_actions.borrow_mut() = actions;
-        unsafe {
-            let _ = SetMenuDefaultItem(menu, open_id, 0);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0, x, y, self.hwnd, None);
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            if cmd.0 != 0 {
-                let action = self.menu_actions.borrow().get(&(cmd.0 as u32)).cloned();
-                if let Some(a) = action {
-                    self.run_action(a);
-                }
-            }
+            _ => Vec::new(),
         }
     }
 
-    fn run_action(&self, a: MenuAction) {
+    pub fn run_action(&self, a: Action) {
         match a {
-            MenuAction::Open => self.flyout.show(),
-            MenuAction::Refresh => self.refresh_all(true),
-            MenuAction::ToggleLink => self.toggle_link(),
-            MenuAction::ToggleSchedule => {
+            Action::Open => self.flyout.show(),
+            Action::Settings => self.flyout.show_page(Page::Settings),
+            Action::About => self.flyout.show_page(Page::About),
+            Action::Refresh => self.refresh_all(true),
+            Action::ToggleLink => self.toggle_link(),
+            Action::ToggleSchedule => {
                 let on = !self.cfg.borrow().schedule.enabled;
                 self.update_config(|c| c.schedule.enabled = on);
                 self.runner.borrow_mut().reset();
                 self.schedule_tick();
             }
-            MenuAction::PauseSchedule => {
+            Action::PauseSchedule => {
                 let cfg = self.cfg.borrow();
                 let loc = location(&cfg);
                 let now = chrono::Local::now();
@@ -1106,16 +996,16 @@ impl App {
                 drop(cfg);
                 self.flyout.invalidate();
             }
-            MenuAction::ResumeSchedule => {
+            Action::ResumeSchedule => {
                 self.runner.borrow_mut().reset();
                 self.schedule_tick();
             }
-            MenuAction::Follow(f) => {
+            Action::Follow(f) => {
                 self.update_config(|c| c.general.follow_power = f);
                 let cfg = self.cfg.borrow().clone();
                 self.register_power(&cfg);
             }
-            MenuAction::Autostart => {
+            Action::Autostart => {
                 let r = if autostart::get().is_some() {
                     autostart::disable()
                 } else {
@@ -1127,72 +1017,89 @@ impl App {
                     self.notify("Start with Windows", &e.to_string(), true, BalloonAction::None);
                 }
             }
-            MenuAction::Setup => run_cli(&["setup"]),
-            MenuAction::Repair(i) => {
+            Action::Setup => run_cli(&["setup"]),
+            Action::Repair(i) => {
                 let name = self.cfg.borrow().monitors.get(i).map(|m| m.name.clone());
                 if let Some(n) = name {
                     run_cli(&["pair", "-m", &n]);
                 }
             }
-            MenuAction::OpenConfig => {
+            Action::OpenConfig => {
                 if !config::path().exists() {
                     self.update_config(|_| {});
                 }
                 open_file(&config::path());
             }
-            MenuAction::OpenLog => open_file(&log::path()),
-            MenuAction::Quit => unsafe {
+            Action::OpenLog => open_file(&log::path()),
+            Action::Quit => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
-            MenuAction::AllOn => self.power_all(true, "menu"),
-            MenuAction::AllOff => self.power_all(false, "menu"),
-            MenuAction::PowerOn(i) => {
+            Action::AllOn => self.power_all(true, "menu"),
+            Action::AllOff => self.power_all(false, "menu"),
+            Action::PowerOn(i) => {
                 let wol = self.cfg.borrow().general.wake_on_lan;
                 self.job(i, Job::PowerOn { wol });
             }
-            MenuAction::PowerOff(i) => self.job(i, Job::PowerOff),
-            MenuAction::Reboot(i) => self.job(i, Job::Reboot),
-            MenuAction::MuteToggle(i) => {
+            Action::PowerOff(i) => self.job(i, Job::PowerOff),
+            Action::Reboot(i) => self.job(i, Job::Reboot),
+            Action::MuteToggle(i) => {
                 let m = self.mons.borrow().get(i).and_then(|m| m.mute).unwrap_or(false);
                 self.job(i, Job::Mute(!m));
             }
-            MenuAction::Choose(i, c, v) => {
-                self.job(i, Job::SetChoice(c, v));
+            Action::Choose(i, c, k) => {
+                let Some(item) = self.choices(i, c).into_iter().nth(k) else { return };
+                self.job(i, Job::SetChoice(c, item.value));
                 if c == Choice::PictureMode {
                     // Backlight is stored per picture mode: re-read everything after.
                     self.job(i, Job::RefreshFull);
                 }
             }
-            MenuAction::Update => {
+            Action::Update => {
                 self.updater.start(self);
-                self.flyout.show();
+                self.show_panel();
             }
-            MenuAction::CheckUpdates => {
+            Action::CheckUpdates => {
                 // The panel shows the outcome; Windows may hide the notification.
                 self.updater.check(self, true);
-                self.flyout.show();
+                self.show_panel();
             }
-            MenuAction::ToggleCheckUpdates => {
+            Action::ToggleCheckUpdates => {
                 let on = !self.cfg.borrow().general.check_updates;
                 self.update_config(|c| c.general.check_updates = on);
                 self.updater.tick(self);
             }
-            MenuAction::ReleaseNotes => open_url(&self.updater.page()),
+            Action::Channel(ch) => {
+                if self.cfg.borrow().general.update_channel != ch {
+                    self.update_config(|c| c.general.update_channel = ch);
+                    self.updater.channel_changed(self);
+                    self.show_panel();
+                }
+            }
+            Action::ReleaseNotes => open_url(&self.updater.page()),
+            Action::Website => open_url(update::PROJECT_PAGE),
+        }
+        self.flyout.refit();
+    }
+
+    /// Opens the panel unless it is already open (on whatever page it shows).
+    fn show_panel(&self) {
+        if !self.flyout.is_visible() {
+            self.flyout.show();
         }
     }
 
     pub fn repair(&self, i: usize) {
-        self.run_action(MenuAction::Repair(i));
+        self.run_action(Action::Repair(i));
     }
 
     pub fn setup(&self) {
-        self.run_action(MenuAction::Setup);
+        self.run_action(Action::Setup);
     }
 
     fn on_balloon_click(&self) {
         match self.balloon.replace(BalloonAction::None) {
             BalloonAction::Setup => run_cli(&["setup"]),
-            BalloonAction::Repair(i) => self.run_action(MenuAction::Repair(i)),
+            BalloonAction::Repair(i) => self.run_action(Action::Repair(i)),
             BalloonAction::Update => self.flyout.show(),
             BalloonAction::None => {}
         }

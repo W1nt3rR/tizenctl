@@ -60,20 +60,28 @@ subnet.
 
 ## Tray app
 
-- **Left-click** the sun icon to open the slider panel. The panel shows one
-  brightness slider per monitor; **Linked** moves them together. The version is next to
-  the panel's title.
+Everything is in the panel that opens when you **left-click** the sun icon:
+
+- One brightness slider per monitor; **Linked** moves them together. The version is next
+  to the title.
   - The mouse wheel works over any slider. The arrow keys and PageUp/PageDown work while
     the panel is open.
-  - **More settings** has contrast, sharpness, shadow detail, colour, tint, volume and
-    mute for each monitor, and shows the picture mode, colour tone and input.
-- **Hotkeys** default to `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown`, changing brightness by 3
-  on every monitor. Hold the keys to keep going. A small indicator shows the result.
-- **Right-click** for the menu:
-  - per-monitor power on/off/restart, input, picture mode, colour tone, mute, and pair again;
-  - all monitors on/off;
-  - schedule on/pause, turning monitors off/on with the PC, and Start with Windows;
-  - set up monitors, the config file, the log and **Updates**.
+- **More settings**, for one monitor at a time:
+  - **Picture:** contrast, sharpness, shadow detail, colour, tint, volume and mute.
+  - **Modes and input:** picture mode, colour tone and input.
+  - **Power:** power on, off and restart, and pairing the monitor again.
+- The gear opens **Settings**:
+  - Start with Windows, the schedule (on, off, pause), and turning the monitors off and on
+    with the PC;
+  - all monitors on or off;
+  - update checks and the release channel (see [Updates](#updates));
+  - finding and pairing monitors, the config file, the log, and **About**.
+
+The **right-click** menu is short: Open, Settings, About and Exit, plus **Update to X and
+restart** when an update is waiting.
+
+**Hotkeys** default to `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown`, changing brightness by 3 on
+every monitor. Hold the keys to keep going. A small indicator shows the result.
 
 The tray app reloads the config file automatically when you save it.
 
@@ -96,11 +104,23 @@ How it installs depends on how you got tizenctl:
   in their folder. A running exe is moved aside (`*.old`, deleted later), never
   overwritten.
 
-Turn automatic checks off with **Updates › Check automatically**, or
-`check_updates = false` in the config file. **Check for updates now** works either way; it
-opens the panel, which shows the result.
+Turn automatic checks off in **Settings** (**Check for updates**), or with
+`check_updates = false` in the config file. **Check now** works either way, and the panel
+shows the result.
+
+**Release channels** (Settings › Release channel, or `update_channel` in the config file):
+
+- **Stable** (the default) gets finished releases only.
+- **Beta** also gets pre-releases (`vX.Y.Z-beta.N`), so new features arrive sooner but are
+  less tested. It always takes the newest release, so a beta copy also moves on to the
+  next stable one.
+
+Switching back from beta to stable never downgrades. You stay on the beta you have until
+a newer stable release comes out.
+
 From the command line, `tizenctl update --check` only checks, and `tizenctl update`
-installs the new version the same way.
+installs the new version the same way. Both follow the configured channel; add
+`--channel beta` or `--channel stable` to override it once.
 
 ## Command line
 
@@ -144,6 +164,7 @@ wake_on_lan = true
 latitude = 51.5                   # only needed for sunrise/sunset entries
 longitude = -0.1
 check_updates = true              # tray app looks for new releases twice a day
+update_channel = "stable"         # "stable" or "beta" (pre-releases too)
 
 [schedule]
 enabled = true
@@ -311,10 +332,15 @@ To publish a release:
 The workflow checks that the tag matches the version in `Cargo.toml`. It then builds the
 installer, the portable exes and zip, and checksums, and publishes them as a GitHub release.
 
-The updater depends on that release: its `vX.Y.Z` tag, and the assets
-`tizenctl-X.Y.Z-x64-setup.exe`, `tizenctl.exe`, `tizenctl-tray.exe` and `SHA256SUMS.txt`.
-It reads releases without signing in, so the repository must be public. Drafts and
-pre-releases are never offered.
+For a **beta**, use a pre-release version such as `0.3.0-beta.1` (also `alpha.N` or `rc.N`)
+in `Cargo.toml` and tag `v0.3.0-beta.1`. The workflow publishes it as a GitHub
+pre-release, which only copies on the beta channel update to. Versions sort as you'd
+expect: `0.3.0-beta.1` < `0.3.0-beta.2` < `0.3.0-rc.1` < `0.3.0`.
+
+The updater depends on that release: its tag, and the assets
+`tizenctl-<version>-x64-setup.exe`, `tizenctl.exe`, `tizenctl-tray.exe` and
+`SHA256SUMS.txt`. It reads releases without signing in, so the repository must be public.
+Drafts are never offered.
 
 ## Security notes
 
