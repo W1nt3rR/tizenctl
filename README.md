@@ -484,6 +484,15 @@ in, so the repository must be public. Drafts are never offered.
 
 </details>
 
+## Made with the help of AI
+
+tizenctl was made with the help of AI. Much of its code, documentation and design was
+written with [Claude Code](https://claude.com/product/claude-code), Anthropic's AI coding
+assistant, under the author's direction. The protocol behaviour described here was measured
+on real Odyssey G70D monitors, and the brightness arithmetic is
+[formally verified](#formal-verification). If something looks wrong, please
+[open an issue](https://github.com/W1nt3rR/tizenctl/issues).
+
 ## Credits
 
 The protocol details come from community work:
