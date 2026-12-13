@@ -71,6 +71,12 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     Ok(tcp)
 }
 
+/// Whether a TCP connection to `host:port` succeeds within `timeout`. It is
+/// closed again at once, without TLS.
+pub fn port_open(host: &str, port: u16, timeout: Duration) -> bool {
+    connect_tcp(host, port, timeout).is_ok()
+}
+
 fn connector(host: &str) -> Result<TlsConnector> {
     TlsConnector::builder()
         .danger_accept_invalid_certs(true)

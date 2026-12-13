@@ -4,6 +4,7 @@ description = "Tray app for Samsung Tizen monitor backlight control"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "tizenctl-tray"

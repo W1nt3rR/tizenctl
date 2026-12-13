@@ -104,6 +104,8 @@ fn brightness_row(i: usize, m: &MonState) -> Row<'static> {
         row.trailing(Trailing::Button(Button::new("Pair", Kind::Tonal, Hit::Pair(i)))).sub("Needs pairing").error()
     } else if m.online == Some(false) {
         row.trailing(Trailing::Next("Offline".into())).sub("Turned off or out of reach")
+    } else if m.standby() {
+        row.trailing(Trailing::Next("Off".into())).sub("In standby")
     } else {
         let row = row.trailing(Trailing::Next(value.map_or_else(|| "…".into(), |v| v.to_string())));
         match (&m.error, m.energy_saving.as_deref()) {
@@ -156,6 +158,15 @@ fn unusable_notice(ui: &mut Ui, i: usize, m: &MonState) {
             tone: Tone::Neutral,
             progress: None,
             button: None,
+        });
+    } else if m.standby() {
+        ui.notice(&Notice {
+            icon: glyph::POWER,
+            title: format!("{} is turned off", m.name),
+            detail: Some("It is in standby. Its settings can be changed once it is on.".into()),
+            tone: Tone::Neutral,
+            progress: None,
+            button: Some(Button::new("Turn on", Kind::Filled, Hit::Act(Action::PowerOn(i)))),
         });
     }
 }

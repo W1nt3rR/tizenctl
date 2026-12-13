@@ -29,7 +29,7 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_APP};
 
 pub use crate::config::Channel;
 use crate::error::{Error, Result};
@@ -557,13 +557,21 @@ fn remove_matching(dir: &Path, f: impl Fn(&str) -> bool) {
 /// Asks the tray app running from `dir` to restart from its replaced exe. False
 /// if none runs from there.
 pub fn restart_tray(dir: &Path) -> bool {
+    let class = HSTRING::from(TRAY_WINDOW_CLASS);
+    let mut after: Option<HWND> = None;
     unsafe {
-        let Ok(h) = FindWindowW(&HSTRING::from(TRAY_WINDOW_CLASS), None) else { return false };
-        // Only the copy that was updated: an installed tray app is another copy.
-        // Its running exe may already be renamed to `*.old`, so compare folders.
-        let in_dir = process_exe(h).is_some_and(|exe| exe.parent().is_some_and(|d| same_dir(d, dir)));
-        in_dir && PostMessageW(Some(h), WM_TRAY_RESTART, WPARAM(0), LPARAM(0)).is_ok()
+        // Several copies can run side by side (a development instance), so look
+        // at every tray window, not just the first.
+        while let Ok(h) = FindWindowExW(None, after, &class, None) {
+            // Only the copy that was updated: an installed tray app is another copy.
+            // Its running exe may already be renamed to `*.old`, so compare folders.
+            if process_exe(h).is_some_and(|exe| exe.parent().is_some_and(|d| same_dir(d, dir))) {
+                return PostMessageW(Some(h), WM_TRAY_RESTART, WPARAM(0), LPARAM(0)).is_ok();
+            }
+            after = Some(h);
+        }
     }
+    false
 }
 
 /// The exe of the process that owns window `h`.

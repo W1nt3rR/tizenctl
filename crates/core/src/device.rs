@@ -14,13 +14,26 @@ pub const DEFAULT_PORT: u16 = 1516;
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(6);
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(75);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Device {
     pub host: String,
     pub port: u16,
+    /// The decrypted token: never print it (see the `Debug` impl).
     pub token: Option<String>,
     pub pin: Option<Fingerprint>,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("pin", &self.pin.as_ref().map(transport::fingerprint_hex))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 /// Values that are strings rather than numbers.
@@ -134,9 +147,24 @@ impl Device {
 
     /// Captures the fingerprint without sending anything authenticated.
     pub fn fetch_fingerprint(&self) -> Result<Option<Fingerprint>> {
+        if PairingMarker::is_raised(&self.host) {
+            return Err(Error::Busy { host: self.host.clone() });
+        }
         // An unauthenticated getter: harmless, answered with a flat -32700.
         let body = rpc::build_request("powerControl", None, &Map::new());
+        let _guard = NamedLock::device(&self.host, self.timeout + Duration::from_secs(2));
         Ok(transport::post(&self.host, self.port, &body, self.timeout, None)?.fingerprint)
+    }
+
+    /// Whether the IP Control port takes connections (IP Remote is on). Even a bare
+    /// connection counts as overlapping one in flight, so this waits its turn too.
+    pub fn port_open(&self) -> bool {
+        // A pairing request is holding a connection open right now.
+        if PairingMarker::is_raised(&self.host) {
+            return true;
+        }
+        let _guard = NamedLock::device(&self.host, self.timeout + Duration::from_secs(2));
+        transport::port_open(&self.host, self.port, Duration::from_millis(800))
     }
 
     fn one(field: &str, v: Value) -> Map<String, Value> {
@@ -276,6 +304,13 @@ mod tests {
         assert!(!is_repeatable("powerControl", &set));
         assert!(!is_repeatable("remoteKeyControl", &Device::one("remoteKey", json!("power"))));
         assert!(is_repeatable("backlightControl", &Device::one("backlight", json!(30))));
+    }
+
+    #[test]
+    fn debug_hides_the_token() {
+        let d = Device::new("192.0.2.10", DEFAULT_PORT).with_token(Some("secret-token-123".into()), None);
+        let s = format!("{d:?}");
+        assert!(!s.contains("secret-token-123") && s.contains("redacted"), "{s}");
     }
 }
 

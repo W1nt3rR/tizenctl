@@ -2,6 +2,8 @@
 //! generated from the Windows accent colour, light or dark to match the Windows
 //! app mode.
 
+use std::sync::OnceLock;
+
 use material_colors::color::Rgb;
 use material_colors::dynamic_color::{DynamicScheme, Variant};
 use windows::core::{w, HSTRING, PCSTR};
@@ -150,12 +152,19 @@ impl Theme {
 pub fn menu_mode(dark: bool) {
     const FORCE_DARK: i32 = 2;
     const FORCE_LIGHT: i32 = 3;
-    unsafe {
-        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+    type SetMode = unsafe extern "system" fn(i32) -> i32;
+    type Flush = unsafe extern "system" fn();
+    // Looked up once; the library stays loaded for the life of the process.
+    static FNS: OnceLock<Option<(SetMode, Flush)>> = OnceLock::new();
+    let fns = FNS.get_or_init(|| unsafe {
+        let ux = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let ordinal = |n: usize| GetProcAddress(ux, PCSTR(n as *const u8));
-        if let (Some(set), Some(flush)) = (ordinal(135), ordinal(136)) {
-            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
-            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+        let (set, flush) = (ordinal(135)?, ordinal(136)?);
+        type Proc = unsafe extern "system" fn() -> isize;
+        Some((std::mem::transmute::<Proc, SetMode>(set), std::mem::transmute::<Proc, Flush>(flush)))
+    });
+    if let Some((set, flush)) = fns {
+        unsafe {
             set(if dark { FORCE_DARK } else { FORCE_LIGHT });
             flush();
         }

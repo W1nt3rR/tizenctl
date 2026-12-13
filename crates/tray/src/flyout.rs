@@ -751,7 +751,12 @@ pub extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             app.show_menu(p.x, p.y);
             LRESULT(0)
         }
-        WM_DPICHANGED => LRESULT(0),
+        WM_DPICHANGED => {
+            // The display's scale changed while the panel is open: `position`
+            // takes the new DPI and size from the monitor it sits on.
+            f.relayout();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             f.hide();
             LRESULT(0)

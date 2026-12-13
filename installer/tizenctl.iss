@@ -62,7 +62,7 @@ Name: "{autoprograms}\tizenctl - set up monitors"; Filename: "{cmd}"; Parameters
 [Registry]
 ; Same value the app's own "Start with Windows" toggle uses, so both stay in sync.
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "tizenctl"; ValueData: """{app}\tizenctl-tray.exe"""; Tasks: autostart; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:PathWithApp}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
 Filename: "{app}\tizenctl-tray.exe"; Description: "Start tizenctl now"; Flags: nowait postinstall skipifsilent
@@ -98,6 +98,19 @@ begin
     exit;
   end;
   Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Path) + ';') = 0;
+end;
+
+{ The user's Path with the app folder added. No stray ';' when Path was empty or
+  missing, and none doubled when it already ends in one. }
+function PathWithApp(Param: string): string;
+var
+  Path: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then
+    Path := '';
+  if (Path <> '') and (Path[Length(Path)] <> ';') then
+    Path := Path + ';';
+  Result := Path + ExpandConstant('{app}');
 end;
 
 procedure RemoveFromPath(Dir: string);

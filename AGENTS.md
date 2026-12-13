@@ -60,7 +60,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `config.rs`: TOML config, `Config::update` (load-modify-save under a lock), name rules and
   host updates.
 - `secret.rs`: DPAPI for tokens.
-- `lock.rs`: named mutexes, `NamedLock::device`/`config` and `PairingMarker`.
+- `lock.rs`: named mutexes, `NamedLock::device`/`power`/`config` and `PairingMarker`.
 - `discovery.rs`: SSDP, an optional /24 sweep, and `:8001/api/v2` identification.
 - `power.rs`, `wol.rs`: power-on from standby, and wake-on-LAN.
 - `schedule.rs`: time-of-day and sunrise/sunset schedule with fades. Pure logic, plus the
@@ -126,8 +126,13 @@ Protocol facts, measured on the G70D:
   actions and must never be re-sent (`device.rs` `is_repeatable`).
 - Backlight is 0–50 and is stored per picture mode, so re-read it instead of caching.
 - `powerOn` is refused in network standby. The remote power key wakes the monitor but
-  toggles, so check the state first.
-- Port 1516 goes silent when the monitor is off.
+  toggles, so check the state first, under `NamedLock::power` so no other caller sends
+  the key too (`power.rs`).
+- Port 1516 goes silent for ~30 s after the monitor turns off, then it answers again in
+  network standby while reporting `powerOff`. The tray treats that as off
+  (`MonState::standby`): no writes, and the schedule skips it until it is on.
+- Any connection to port 1516, even a bare TCP probe, goes through the device lock and
+  the pairing check (`Device::port_open`).
 - Energy Saving Solution, HDR and some picture modes make writes fail with `-32002`. Name the
   likely cause instead of failing silently.
 

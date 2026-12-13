@@ -81,8 +81,15 @@ pub struct MonState {
 }
 
 impl MonState {
+    /// Answering, but switched off (network standby): nothing can be changed
+    /// until it is turned on.
+    pub fn standby(&self) -> bool {
+        self.online != Some(false) && self.power.as_deref() == Some("powerOff")
+    }
+
+    /// Whether its settings can be read and changed now.
     pub fn usable(&self) -> bool {
-        self.online != Some(false) && !self.needs_pair
+        self.online != Some(false) && !self.needs_pair && !self.standby()
     }
 }
 
@@ -407,6 +414,8 @@ impl App {
                         "not paired".to_string()
                     } else if m.online == Some(false) {
                         "offline".to_string()
+                    } else if m.standby() {
+                        "off".to_string()
                     } else {
                         m.values.get(&Setting::Backlight).map(|v| v.to_string()).unwrap_or_else(|| "…".into())
                     };
@@ -519,6 +528,13 @@ impl App {
             if m.needs_pair {
                 return;
             }
+            if m.standby() {
+                // It would refuse the change. It may have been switched on with its
+                // own button since the last check, though: look, for the next press.
+                drop(mons);
+                self.job(i, Job::RefreshQuick);
+                return;
+            }
             // Optimistic display only; the worker applies the step to the monitor's
             // real current value and reports back. A monitor marked offline still gets
             // the step: it may be back (switched on with its own button, or one request
@@ -600,9 +616,11 @@ impl App {
         let mut warn_pair = None;
         let mut came_back = false;
         let mut retry_schedule = None;
+        let woke;
         {
             let mut mons = self.mons.borrow_mut();
             let Some(m) = mons.get_mut(i) else { return };
+            let was_standby = m.standby();
             let ok = !matches!(msg.event, Event::Error { .. });
             if ok {
                 if m.online == Some(false) {
@@ -670,14 +688,21 @@ impl App {
                     }
                 }
             }
+            woke = was_standby && !m.standby() && m.online == Some(true);
         }
         if let Some(name) = retry_schedule {
             self.runner.borrow_mut().forget(&name);
         }
-        if came_back {
-            // Power, input and mode may all have changed while it was away.
+        if came_back || woke {
+            // Power, input and mode may all have changed while it was away or off.
             self.job(i, Job::RefreshFull);
+        }
+        if came_back {
             self.discovery_interval.set(DISCOVERY_MIN);
+        }
+        if woke {
+            // The schedule skipped it while it was off.
+            self.schedule_tick();
         }
         if let Some(name) = warn_pair {
             log!("{name}: token rejected");
@@ -743,27 +768,29 @@ impl App {
             return Some("Schedule needs latitude/longitude for sunrise/sunset".into());
         }
         let now = chrono::Local::now();
-        let first = self.mons.borrow().first().map(|m| m.name.clone())?;
+        let names: Vec<String> = self.mons.borrow().iter().map(|m| m.name.clone()).collect();
         let runner = self.runner.borrow();
-        let paused: Vec<String> = self
-            .mons
-            .borrow()
-            .iter()
-            .filter(|m| runner.is_paused(&m.name, now.timestamp()))
-            .map(|m| m.name.clone())
-            .collect();
-        let plan = cfg.schedule.plan(&now, loc, &first)?;
+        let paused: Vec<String> = names.iter().filter(|n| runner.is_paused(n, now.timestamp())).cloned().collect();
+        // Describe a paused monitor (its next entry is when it resumes), else the
+        // first one the schedule has entries for: some may name only one monitor.
+        let (who, plan) =
+            paused.iter().chain(&names).find_map(|n| cfg.schedule.plan(&now, loc, n).map(|p| (n.clone(), p)))?;
         let next = plan.next.map(|n| {
             // The next entry's own value, not the start of its fade.
-            let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &first).map(|p| p.target);
+            let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &who).map(|p| p.target);
             format!("next {}{}", n.format("%H:%M"), later.map(|v| format!(" → {v}")).unwrap_or_default())
         });
         let base = if plan.fading { format!("Schedule fading to {}", plan.target) } else { "Schedule on".to_string() };
-        Some(match (paused.is_empty(), next) {
-            (true, Some(n)) => format!("{base} · {n}"),
-            (true, None) => base,
-            (false, Some(n)) => format!("Schedule paused · resumes {n}"),
-            (false, None) => "Schedule paused".into(),
+        let paused_label = if paused.len() < names.len() {
+            format!("Schedule paused for {}", paused.join(", "))
+        } else {
+            "Schedule paused".to_string()
+        };
+        Some(match (paused.contains(&who), next) {
+            (false, Some(n)) => format!("{base} · {n}"),
+            (false, None) => base,
+            (true, Some(n)) => format!("{paused_label} · resumes {n}"),
+            (true, None) => paused_label,
         })
     }
 
@@ -1054,8 +1081,9 @@ impl App {
             Action::Choose(i, c, k) => {
                 let Some(item) = self.choices(i, c).into_iter().nth(k) else { return };
                 self.job(i, Job::SetChoice(c, item.value));
-                if c == Choice::PictureMode {
-                    // Backlight is stored per picture mode: re-read everything after.
+                if matches!(c, Choice::PictureMode | Choice::Input) {
+                    // Backlight is stored per picture mode, and picture settings can
+                    // be per input: re-read everything after.
                     self.job(i, Job::RefreshFull);
                 }
             }

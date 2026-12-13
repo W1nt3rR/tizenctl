@@ -60,6 +60,13 @@ impl NamedLock {
         NamedLock::acquire(&mutex_name("device", host), timeout)
     }
 
+    /// Serialises switching one monitor on. Waking it from standby takes a toggling
+    /// key and several seconds before it reports `powerOn`; two at once would send
+    /// the key twice and switch it back off. Taken before `device`, never inside it.
+    pub fn power(host: &str, timeout: Duration) -> NamedLock {
+        NamedLock::acquire(&mutex_name("power", host), timeout)
+    }
+
     /// Serialises load-modify-save of the config file between the CLI and the tray.
     pub fn config(timeout: Duration) -> NamedLock {
         NamedLock::acquire(&mutex_name("config", "file"), timeout)

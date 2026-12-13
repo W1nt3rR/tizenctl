@@ -94,7 +94,11 @@ pub fn read_response<R: Read>(r: &mut R, host: &str) -> Result<Response> {
             loop {
                 let n = match read_some(r, &mut chunk, host) {
                     Ok(n) => n,
-                    // Without a length, EOF and reset both mean "done".
+                    // A stall is never the end of the body: the server closes the
+                    // connection when it is done.
+                    Err(e @ Error::Timeout { .. }) => return Err(e),
+                    // Without a length, EOF and reset both mean "done". A chunked
+                    // body cut short fails in `dechunk`.
                     Err(_) if !body.is_empty() => 0,
                     Err(e) => return Err(e),
                 };
@@ -200,6 +204,31 @@ Server: Samsung IP Control Server/1.0\r\nContent-length:42\r\nConnection: close\
     fn body_to_eof_without_length() {
         let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":1}";
         assert_eq!(read_response(&mut &raw[..], "x").unwrap().body, br#"{"a":1}"#);
+    }
+
+    /// Returns its data, then fails with `kind` instead of reaching EOF.
+    struct ThenFail<'a>(&'a [u8], io::ErrorKind);
+    impl Read for ThenFail<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(self.1.into());
+            }
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn stall_mid_body_is_a_timeout() {
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":";
+        let e = read_response(&mut ThenFail(raw, io::ErrorKind::TimedOut), "x").unwrap_err();
+        assert!(matches!(e, Error::Timeout { .. }), "{e:?}");
+        // A reset after the body, without a length, still ends it.
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":1}";
+        let r = read_response(&mut ThenFail(raw, io::ErrorKind::ConnectionReset), "x").unwrap();
+        assert_eq!(r.body, br#"{"a":1}"#);
     }
 
     #[test]

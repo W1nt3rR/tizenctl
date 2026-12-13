@@ -201,6 +201,8 @@ pub fn suggest_name(device_name: &str, taken: &[String]) -> String {
         .split_whitespace()
         .last()
         .filter(|w| w.chars().all(|c| c.is_alphanumeric()) && w.len() <= 12)
+        // Reserved by `config::check_name`.
+        .filter(|w| !w.eq_ignore_ascii_case("all"))
         .map(str::to_string)
         .unwrap_or_else(|| "Monitor".to_string());
     if !taken.iter().any(|t| t.eq_ignore_ascii_case(&base)) {
@@ -240,5 +242,6 @@ mod tests {
         assert_eq!(suggest_name("32\" Odyssey G7 Left", &[]), "Left");
         assert_eq!(suggest_name("32\" Odyssey G7 Left", &["left".into()]), "Left2");
         assert_eq!(suggest_name("[TV] Samsung 7 Series (55)", &[]), "Monitor");
+        assert_eq!(suggest_name("Odyssey ALL", &[]), "Monitor");
     }
 }

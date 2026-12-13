@@ -326,7 +326,8 @@ where
             .collect();
         println!("{}", Value::Array(arr));
     } else {
-        let width = results.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        // In characters, as `{:<width$}` pads: names may have non-ASCII letters.
+        let width = results.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
         for (n, r) in &results {
             match r {
                 Ok(o) => println!("{n:<width$}  {}", o.text),
@@ -404,7 +405,7 @@ fn power_cmd(cli: &Cli, cfg: &Config, a: PowerAction) -> R<bool> {
         },
         PowerAction::Off => d.power_off().map(|_| Out::new("powering off", json!("powerOff"))),
         PowerAction::Reboot => d.reboot().map(|_| Out::new("rebooting", json!("reboot"))),
-        PowerAction::On => match power::power_on(m, wol, Duration::from_secs(60))? {
+        PowerAction::On => match power::power_on(m, wol, Duration::from_secs(60), &|| false)? {
             WakeOutcome::Direct => Ok(Out::new("on", json!("powerOn"))),
             WakeOutcome::RemoteKey => Ok(Out::new("on (woken from standby with the remote power key)", json!("powerOn"))),
             WakeOutcome::AfterWait => Ok(Out::new("on (after it rejoined the network)", json!("powerOn"))),
@@ -497,7 +498,7 @@ fn discover_cmd(cli: &Cli, cfg: &mut Config, scan: bool) -> R<bool> {
         return Ok(false);
     }
     for f in &found {
-        let ipc = port_open(&f.host, DEFAULT_PORT);
+        let ipc = port_open(&f.host);
         println!(
             "{:<16} {:<28} {:<16} {}{}",
             f.host,
@@ -513,18 +514,17 @@ fn discover_cmd(cli: &Cli, cfg: &mut Config, scan: bool) -> R<bool> {
     Ok(true)
 }
 
-fn port_open(host: &str, port: u16) -> bool {
-    use std::net::{SocketAddr, TcpStream};
-    host.parse()
-        .ok()
-        .map(|ip| TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(800)).is_ok())
-        .unwrap_or(false)
+/// Whether a found monitor's IP Control port is open. Waits for any call the tray
+/// app has in flight, because the monitor resets overlapping connections.
+fn port_open(host: &str) -> bool {
+    Device::new(host, DEFAULT_PORT).port_open()
 }
 
 const ENABLE_IP_REMOTE: &str =
     "On the monitor: Settings > All Settings > Connection > Network > Expert Settings > IP Remote > On";
 
 fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
+    let before = cfg.clone();
     println!("Searching for Samsung Tizen monitors...");
     let found = discovery::discover(Duration::from_millis(2500), sweep(scan));
     for m in update_moved(cfg, &found)? {
@@ -541,23 +541,40 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
         println!("{}  {}  ({})", f.host, f.name, f.model);
         if let Some(existing) = cfg.find_found(f) {
             let name = existing.name.clone();
-            let healthy = existing.device().and_then(|d| d.get(Setting::Backlight)).is_ok();
-            if healthy {
-                println!("  already set up as {name}, working");
-                continue;
+            // Pairing again signs out every other app paired with the monitor, so it
+            // is only the answer when the token is missing or was rejected.
+            let offer = match existing.device().and_then(|d| d.get(Setting::Backlight)) {
+                Ok(_) => {
+                    println!("  already set up as {name}, working");
+                    continue;
+                }
+                Err(e) if e.needs_pairing() => {
+                    Some((format!("  {name} is configured but has no working token ({e}). Pair it again?"), true))
+                }
+                Err(e @ Error::CertMismatch { .. }) => {
+                    println!("  {name}: {e}");
+                    Some(("  Pair it again?".to_string(), false))
+                }
+                Err(e) => {
+                    println!("  already set up as {name}, but reading it failed: {}", explain(&e));
+                    println!("  Its token was not rejected, so it is not paired again.");
+                    all_ok = false;
+                    None
+                }
+            };
+            if let Some((q, default_yes)) = offer {
+                if yes(&q, default_yes) {
+                    all_ok &= pair_one(cfg, &name)?;
+                }
             }
-            if !yes(&format!("  {name} is configured but not answering correctly. Pair it again?"), true) {
-                continue;
-            }
-            all_ok &= pair_one(cfg, &name)?;
             continue;
         }
         if !yes("  Add this monitor?", true) {
             continue;
         }
-        if !port_open(&f.host, DEFAULT_PORT) {
+        if !port_open(&f.host) {
             println!("  IP Remote is off. {ENABLE_IP_REMOTE}");
-            if !yes("  Done? Check again", true) || !port_open(&f.host, DEFAULT_PORT) {
+            if !yes("  Done? Check again", true) || !port_open(&f.host) {
                 println!("  Skipped (port 1516 still closed).");
                 all_ok = false;
                 continue;
@@ -584,8 +601,12 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
         all_ok &= pair_one(cfg, &name)?;
     }
     println!();
-    println!("Config saved to {}", config::path().display());
-    println!("Try: tizenctl status   |   tizenctl b 30   |   start tizenctl-tray.exe for the tray app");
+    if *cfg != before {
+        println!("Config saved to {}", config::path().display());
+    }
+    if !cfg.monitors.is_empty() {
+        println!("Try: tizenctl status   |   tizenctl b 30   |   start tizenctl-tray.exe for the tray app");
+    }
     Ok(all_ok)
 }
 

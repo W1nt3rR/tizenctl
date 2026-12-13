@@ -107,7 +107,7 @@ impl Default for General {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Monitor {
     pub name: String,
@@ -135,6 +135,26 @@ pub struct Monitor {
     /// Inputs offered in menus.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<String>,
+}
+
+/// Leaves the token out: it may be stored in plain text.
+impl std::fmt::Debug for Monitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Monitor")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("token", &if self.token.is_empty() { "" } else { "<redacted>" })
+            .field("cert_sha256", &self.cert_sha256)
+            .field("duid", &self.duid)
+            .field("mac", &self.mac)
+            .field("model", &self.model)
+            .field("firmware", &self.firmware)
+            .field("picture_modes", &self.picture_modes)
+            .field("color_tones", &self.color_tones)
+            .field("inputs", &self.inputs)
+            .finish()
+    }
 }
 
 impl Monitor {
@@ -233,6 +253,13 @@ impl Config {
             }
             if m.host.trim().is_empty() {
                 return Err(format!("monitor {:?} has no host", m.name));
+            }
+        }
+        // Out of range, sunrise and sunset would quietly never come (as in polar night).
+        for (what, v, max) in [("latitude", self.general.latitude, 90.0), ("longitude", self.general.longitude, 180.0)]
+        {
+            if let Some(v) = v.filter(|v| !(-max..=max).contains(v)) {
+                return Err(format!("general.{what} = {v} is outside -{max}..{max}"));
             }
         }
         self.schedule.validate()
@@ -373,6 +400,15 @@ mod tests {
         assert_eq!(c.general.hotkey_up, "Ctrl+Alt+PageUp");
         assert_eq!(c.monitors[0].port, 0);
         assert_eq!(c.monitors[0].device().unwrap().port, DEFAULT_PORT);
+    }
+
+    #[test]
+    fn coordinates_in_range() {
+        assert!(Config::parse("[general]\nlatitude = 51.5\nlongitude = -0.1\n").is_ok());
+        assert!(Config::parse("[general]\nlatitude = -90.0\nlongitude = 180.0\n").is_ok());
+        for bad in ["latitude = 91.0", "latitude = -90.5", "longitude = 181.0", "longitude = nan", "latitude = inf"] {
+            assert!(Config::parse(&format!("[general]\n{bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

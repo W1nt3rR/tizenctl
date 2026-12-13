@@ -170,7 +170,7 @@ impl Osd {
                         p.fill(Rect::new(bar.x + rest, bar.y, bar.w - rest, bar.h), 4.0, t.secondary_container);
                         p.circle(bar.right() - 4.0, cy, 2.0, t.primary);
                     }
-                    let label = if m.online == Some(false) {
+                    let label = if m.online == Some(false) || m.standby() {
                         "off".to_string()
                     } else {
                         v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())

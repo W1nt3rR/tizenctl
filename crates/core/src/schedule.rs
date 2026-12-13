@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Setting;
@@ -46,10 +46,16 @@ pub struct TimeSpec {
     pub offset_min: i64,
 }
 
+/// The largest offset an entry may have, either way: a day. [`Schedule::plan`]
+/// looks two days back and ahead, which covers every entry within this.
+pub const MAX_OFFSET_MIN: i64 = 24 * 60;
+
 impl TimeSpec {
     pub fn parse(s: &str) -> Result<TimeSpec, String> {
         let s = s.trim().to_ascii_lowercase();
-        let bad = || format!("bad schedule time {s:?}: use HH:MM, sunrise or sunset, optionally +/-NNm or +/-Nh");
+        let bad = || {
+            format!("bad schedule time {s:?}: use HH:MM, sunrise or sunset, optionally +/-NNm or +/-Nh (at most 24h)")
+        };
         let split = s.char_indices().skip(1).find(|&(_, c)| c == '+' || c == '-').map(|(i, _)| i);
         let (base, off) = match split {
             Some(i) => (&s[..i], Some(&s[i..])),
@@ -73,7 +79,15 @@ impl TimeSpec {
                 } else {
                     (rest, 1)
                 };
-                sign * num.trim().parse::<i64>().map_err(|_| bad())? * mult
+                // Hand-edited configs can hold anything: no overflow, and no offset
+                // so large that adding it to a date fails later.
+                num.trim()
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|n| n.checked_mul(mult))
+                    .and_then(|n| n.checked_mul(sign))
+                    .filter(|n| n.abs() <= MAX_OFFSET_MIN)
+                    .ok_or_else(bad)?
             }
         };
         Ok(TimeSpec { anchor, offset_min })
@@ -94,7 +108,7 @@ impl TimeSpec {
                 t.with_timezone(tz)
             }
         };
-        Some(base + Duration::minutes(self.offset_min))
+        base.checked_add_signed(Duration::try_minutes(self.offset_min)?)
     }
 }
 
@@ -123,7 +137,10 @@ impl Schedule {
         let tz = now.timezone();
         let today = now.date_naive();
         let mut events: Vec<(DateTime<Tz>, i64)> = Vec::new();
-        for day in [today.pred_opt()?, today, today.succ_opt()?] {
+        // An entry's offset is at most a day, so the event in force came from at most
+        // two days ago, and the next one from at most two days ahead.
+        let first = today.checked_sub_days(Days::new(2))?;
+        for day in first.iter_days().take(5) {
             for e in self.entries.iter().filter(|e| Self::applies(e, monitor)) {
                 if let Some(t) = TimeSpec::parse(&e.at).ok().and_then(|s| s.on(day, &tz, loc)) {
                     events.push((t, e.backlight));
@@ -290,6 +307,29 @@ mod tests {
         assert_eq!(TimeSpec::parse("22:00-15").unwrap().offset_min, -15);
         assert!(TimeSpec::parse("25:00").is_err());
         assert!(TimeSpec::parse("noon").is_err());
+    }
+
+    #[test]
+    fn offsets_are_bounded() {
+        assert_eq!(TimeSpec::parse("12:00+24h").unwrap().offset_min, MAX_OFFSET_MIN);
+        assert_eq!(TimeSpec::parse("12:00-1440m").unwrap().offset_min, -MAX_OFFSET_MIN);
+        for bad in ["12:00+25h", "sunset-1441", "sunrise+200000000000000000h", "07:00+9223372036854775807m"] {
+            assert!(TimeSpec::parse(bad).is_err(), "{bad}");
+            assert!(sched(&[(bad, 10)]).validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn day_long_offsets_leave_no_gaps() {
+        // 23:00+24h from the day before yesterday is in force at noon today.
+        let s = sched(&[("23:00+24h", 30)]);
+        let p = s.plan(&at(12, 0), None, "x").unwrap();
+        assert_eq!(p.value, 30);
+        assert_eq!(p.since, at(23, 0) - Duration::days(1));
+        assert_eq!(p.next.unwrap(), at(23, 0));
+        // Tomorrow's 00:30-24h fired at 00:30 today.
+        let s = sched(&[("00:30-24h", 5)]);
+        assert_eq!(s.plan(&at(12, 0), None, "x").unwrap().since, at(0, 30));
     }
 
     #[test]

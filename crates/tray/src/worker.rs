@@ -17,7 +17,7 @@ use crate::app::WM_APP_WORKER;
 
 #[derive(Debug, Clone)]
 pub enum Job {
-    /// Backlight only (cheap; used for periodic checks).
+    /// Power and backlight only (cheap; used for periodic checks).
     RefreshQuick,
     /// Every value plus power/input/mode, for the flyout and menus.
     RefreshFull,
@@ -62,7 +62,38 @@ pub struct Message {
 struct Shared {
     pending: Pending,
     jobs: VecDeque<Job>,
+    /// The job the thread is doing now (a power-on can take a minute).
+    running: Option<Job>,
     quit: bool,
+}
+
+impl Shared {
+    /// Queues a job, merging it with what is already waiting.
+    fn push(&mut self, j: Job) {
+        // The newest power request wins over the opposite one still in the queue.
+        match &j {
+            Job::PowerOn { .. } => self.jobs.retain(|x| !matches!(x, Job::PowerOff)),
+            Job::PowerOff => self.jobs.retain(|x| !matches!(x, Job::PowerOn { .. })),
+            _ => {}
+        }
+        // Refreshes are idempotent: never queue two of the same kind. Power-on can
+        // be asked for twice by one wake (resume, then display-on while the first
+        // is still running); once is enough.
+        let dup = match &j {
+            Job::RefreshQuick => self.jobs.iter().any(|x| matches!(x, Job::RefreshQuick | Job::RefreshFull)),
+            Job::RefreshFull => self.jobs.iter().any(|x| matches!(x, Job::RefreshFull)),
+            Job::PowerOn { .. } => self.jobs.iter().chain(&self.running).any(|x| matches!(x, Job::PowerOn { .. })),
+            _ => false,
+        };
+        if !dup {
+            self.jobs.push_back(j);
+        }
+    }
+
+    /// Whether a power-on still waiting for the monitor should give up.
+    fn power_on_cancelled(&self) -> bool {
+        self.quit || self.jobs.iter().any(|j| matches!(j, Job::PowerOff))
+    }
 }
 
 pub struct Worker {
@@ -90,18 +121,7 @@ impl Worker {
 
     pub fn job(&self, j: Job) {
         let (m, cv) = &*self.shared;
-        let mut g = m.lock().unwrap();
-        // Refreshes are idempotent: never queue two of the same kind. Power-on can
-        // be asked for twice by one wake (resume and display-on); once is enough.
-        let dup = match &j {
-            Job::RefreshQuick => g.jobs.iter().any(|x| matches!(x, Job::RefreshQuick | Job::RefreshFull)),
-            Job::RefreshFull => g.jobs.iter().any(|x| matches!(x, Job::RefreshFull)),
-            Job::PowerOn { .. } => g.jobs.iter().any(|x| matches!(x, Job::PowerOn { .. })),
-            _ => false,
-        };
-        if !dup {
-            g.jobs.push_back(j);
-        }
+        m.lock().unwrap().push(j);
         cv.notify_one();
     }
 
@@ -114,7 +134,8 @@ impl Worker {
             g.jobs.clear();
             cv.notify_one();
         }
-        // Don't block the UI on a hung request; the thread exits after its current call.
+        // Don't block the UI on a hung request; the thread exits after its current
+        // call (a power-on still waiting for the monitor gives up at once).
         drop(self.thread.take());
     }
 }
@@ -166,10 +187,21 @@ fn run(monitor: Monitor, index: usize, generation: u32, hwnd_raw: isize, shared:
                     break Work::Set(s, t);
                 }
                 if let Some(j) = g.jobs.pop_front() {
+                    g.running = Some(j.clone());
                     break Work::Job(j);
                 }
                 g = cv.wait(g).unwrap();
             }
+        };
+        // Checked while a power-on waits. Giving up clears `running` in the same
+        // step, so a power-on asked for right after is queued, not taken as a duplicate.
+        let cancelled = || {
+            let mut g = lock.lock().unwrap();
+            let c = g.power_on_cancelled();
+            if c {
+                g.running = None;
+            }
+            c
         };
         match work {
             Work::Set(s, t) => {
@@ -203,11 +235,13 @@ fn run(monitor: Monitor, index: usize, generation: u32, hwnd_raw: isize, shared:
                     }
                 }
             }
-            Work::Job(j) => match do_job(&dev, &monitor, &j, &mut known) {
-                Ok(Some(ev)) => post(ev),
-                Ok(None) => {}
-                Err(e) => post(error_event(job_name(&j), &e)),
-            },
+            Work::Job(j) => {
+                match do_job(&dev, &monitor, &j, &mut known, &cancelled) {
+                    Ok(events) => events.into_iter().for_each(&post),
+                    Err(e) => post(error_event(job_name(&j), &e)),
+                }
+                lock.lock().unwrap().running = None;
+            }
         }
     }
 }
@@ -236,44 +270,142 @@ fn error_event(what: &str, e: &Error) -> Event {
     }
 }
 
-fn do_job(dev: &Device, monitor: &Monitor, j: &Job, known: &mut Known) -> Result<Option<Event>, Error> {
-    Ok(Some(match j {
+/// The power state, read first by refreshes: in network standby the monitor still
+/// answers, but it is off. None when only this call failed; the monitor being
+/// offline is an error.
+fn power_state(dev: &Device) -> Result<Option<String>, Error> {
+    match dev.get_choice(Choice::Power) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.is_offline() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+fn do_job(
+    dev: &Device,
+    monitor: &Monitor,
+    j: &Job,
+    known: &mut Known,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Event>, Error> {
+    Ok(match j {
         Job::RefreshQuick => {
-            let v = dev.get(Setting::Backlight)?;
-            known.insert(Setting::Backlight, (v, Instant::now()));
-            Event::Value(Setting::Backlight, v)
+            let power = power_state(dev)?;
+            let mut events: Vec<Event> = power.clone().map(|p| Event::Choice(Choice::Power, p)).into_iter().collect();
+            if power.as_deref() != Some("powerOff") {
+                let v = dev.get(Setting::Backlight)?;
+                known.insert(Setting::Backlight, (v, Instant::now()));
+                events.push(Event::Value(Setting::Backlight, v));
+            }
+            events
         }
         Job::RefreshFull => {
+            let power = power_state(dev)?;
+            if power.as_deref() == Some("powerOff") {
+                // Nothing else can be read or changed until it is switched on.
+                return Ok(vec![Event::Choice(Choice::Power, "powerOff".into())]);
+            }
             let (values, tv) = dev.read_all_with_tv()?;
             let now = Instant::now();
             known.clear();
             known.extend(values.iter().map(|(s, v)| (*s, (*v, now))));
             let s = |k: &str| tv.get(k).and_then(tizen_core::rpc::as_string);
-            Event::Snapshot(Snapshot {
+            vec![Event::Snapshot(Snapshot {
                 values,
-                power: dev.get_choice(Choice::Power).ok(),
+                power,
                 input: s("inputSource"),
                 picture_mode: s("pictureMode"),
                 color_tone: dev.get_choice(Choice::ColorTone).ok(),
                 mute: s("mute").map(|m| m == "muteOn"),
                 energy_saving: dev.get_choice(Choice::EnergySaving).ok(),
-            })
+            })]
         }
-        Job::SetChoice(c, v) => Event::Choice(*c, dev.set_choice(*c, v)?),
-        Job::Mute(on) => Event::Mute(dev.set_mute(*on)?),
+        Job::SetChoice(c, v) => {
+            // Backlight and the picture levels are stored per picture mode (and
+            // perhaps per input): a step must not start from the old mode's value.
+            known.clear();
+            vec![Event::Choice(*c, dev.set_choice(*c, v)?)]
+        }
+        Job::Mute(on) => vec![Event::Mute(dev.set_mute(*on)?)],
         Job::PowerOff => {
             dev.power_off()?;
-            Event::PowerDone("powerOff".into())
+            vec![Event::PowerDone("powerOff".into())]
         }
         Job::Reboot => {
             dev.reboot()?;
-            Event::PowerDone("reboot".into())
+            vec![Event::PowerDone("reboot".into())]
         }
-        Job::PowerOn { wol } => match power::power_on(monitor, *wol, Duration::from_secs(60))? {
-            WakeOutcome::Direct | WakeOutcome::RemoteKey | WakeOutcome::AfterWait => Event::PowerDone("powerOn".into()),
+        Job::PowerOn { wol } => match power::power_on(monitor, *wol, Duration::from_secs(60), cancelled)? {
+            WakeOutcome::Direct | WakeOutcome::RemoteKey | WakeOutcome::AfterWait => {
+                known.clear();
+                vec![Event::PowerDone("powerOn".into())]
+            }
             WakeOutcome::NoAnswer => {
                 return Err(Error::Other("the monitor did not come back on the network".into()));
             }
         },
-    }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(s: &Shared) -> Vec<&'static str> {
+        s.jobs
+            .iter()
+            .map(|j| match j {
+                Job::RefreshQuick => "quick",
+                Job::RefreshFull => "full",
+                Job::PowerOn { .. } => "on",
+                Job::PowerOff => "off",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn refreshes_are_merged() {
+        let mut s = Shared::default();
+        s.push(Job::RefreshFull);
+        s.push(Job::RefreshQuick);
+        s.push(Job::RefreshFull);
+        assert_eq!(kinds(&s), ["full"]);
+    }
+
+    #[test]
+    fn one_wake_powers_on_once_even_while_running() {
+        let mut s = Shared::default();
+        s.push(Job::PowerOn { wol: true });
+        s.running = s.jobs.pop_front();
+        // Display-on right after the resume that started it.
+        s.push(Job::PowerOn { wol: true });
+        assert!(s.jobs.is_empty());
+        assert!(!s.power_on_cancelled());
+    }
+
+    #[test]
+    fn newest_power_request_wins() {
+        let mut s = Shared::default();
+        s.push(Job::PowerOff);
+        s.push(Job::RefreshQuick);
+        s.push(Job::PowerOn { wol: false });
+        assert_eq!(kinds(&s), ["quick", "on"]);
+        s.push(Job::PowerOff);
+        assert_eq!(kinds(&s), ["quick", "off"]);
+    }
+
+    #[test]
+    fn power_off_cancels_a_waiting_power_on() {
+        let mut s = Shared { running: Some(Job::PowerOn { wol: true }), ..Default::default() };
+        s.push(Job::PowerOff);
+        assert!(s.power_on_cancelled());
+        // Switched back on before the power-off ran: the running one carries on.
+        s.push(Job::PowerOn { wol: true });
+        assert!(s.jobs.is_empty());
+        assert!(!s.power_on_cancelled());
+        // A stopped worker gives up too.
+        s.quit = true;
+        assert!(s.power_on_cancelled());
+    }
 }
