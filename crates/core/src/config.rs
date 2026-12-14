@@ -21,6 +21,23 @@ pub struct Config {
     #[serde(rename = "monitor")]
     pub monitors: Vec<Monitor>,
     pub schedule: Schedule,
+    /// Names for DDC/CI monitors, and which to hide. They are found by themselves;
+    /// these entries are optional.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ddc: Vec<DdcEntry>,
+}
+
+/// Settings for one DDC/CI monitor, by the id `tizenctl list` shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DdcEntry {
+    pub id: String,
+    /// Its name in tizenctl, instead of its model name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Leave it out of the tray app and the CLI.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -255,6 +272,21 @@ impl Config {
                 return Err(format!("monitor {:?} has no host", m.name));
             }
         }
+        let mut ids = std::collections::HashSet::new();
+        for d in &self.ddc {
+            if d.id.trim().is_empty() {
+                return Err("a [[ddc]] entry has no id (see `tizenctl list`)".into());
+            }
+            if !ids.insert(d.id.as_str()) {
+                return Err(format!("[[ddc]] id {:?} is listed twice", d.id));
+            }
+            if !d.name.is_empty() {
+                check_name(&d.name)?;
+                if !seen.insert(d.name.to_ascii_lowercase()) {
+                    return Err(format!("monitor name {:?} is used twice", d.name));
+                }
+            }
+        }
         // Out of range, sunrise and sunset would quietly never come (as in polar night).
         for (what, v, max) in [("latitude", self.general.latitude, 90.0), ("longitude", self.general.longitude, 180.0)]
         {
@@ -374,6 +406,11 @@ const HEADER: &str = "\
 # Schedule entries:  [[schedule.entry]]  at = \"07:30\" | \"sunrise\" | \"sunset-30m\" | \"sunrise+1h\"
 #                    backlight = 0..50   monitors = [\"Left\"] (optional, default all)
 # sunrise/sunset need general.latitude and general.longitude.
+# step and schedule backlight are on Samsung's 0-50 scale; DDC/CI monitors get the
+# same fraction of their own scale (backlight = 25 is half brightness on both).
+#
+# DDC/CI monitors are found by themselves. To rename or hide one, add
+#   [[ddc]]  id = \"...\" (from `tizenctl list`)  name = \"Desk\"  hide = true
 ";
 
 #[cfg(test)]
@@ -415,6 +452,28 @@ mod tests {
     fn rejects_duplicates() {
         let s = "[[monitor]]\nname='A'\nhost='1'\n[[monitor]]\nname='a'\nhost='2'\n";
         assert!(Config::parse(s).is_err());
+    }
+
+    #[test]
+    fn ddc_entries() {
+        let mut c = Config::default();
+        c.monitors.push(Monitor::new("Left", "192.0.2.10"));
+        c.ddc.push(DdcEntry { id: "DEL41B8#1".into(), name: "Desk".into(), hide: false });
+        c.ddc.push(DdcEntry { id: "GSM5B7F#2".into(), name: String::new(), hide: true });
+        let s = c.to_toml();
+        assert!(!s.contains("hide = false"), "{s}");
+        assert_eq!(Config::parse(&s).unwrap(), c);
+        // Names follow the monitor rules and are unique across both kinds.
+        let mon = "[[monitor]]\nname='Left'\nhost='192.0.2.10'\n";
+        for bad in [
+            "[[ddc]]\nname='Desk'\n",
+            "[[ddc]]\nid='A'\n[[ddc]]\nid='A'\n",
+            "[[ddc]]\nid='A'\nname='all'\n",
+            "[[ddc]]\nid='A'\nname='left'\n",
+            "[[ddc]]\nid='A'\nname='Desk'\n[[ddc]]\nid='B'\nname='desk'\n",
+        ] {
+            assert!(Config::parse(&format!("{mon}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

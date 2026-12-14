@@ -701,10 +701,17 @@ fn lines_per_notch() -> f32 {
     lines.clamp(1, 100) as f32
 }
 
-/// Keys on a focused slider. True if the key was used.
+/// The range of a setting on monitor `mon`.
+fn range_of(mon: usize, setting: Setting) -> tizen_core::settings::Range {
+    app().and_then(|a| a.mons.borrow().get(mon).map(|m| m.range(setting))).unwrap_or(setting.range())
+}
+
+/// Keys on a focused slider. True if the key was used. Arrows move one unit of the
+/// monitor's own scale; Page Up and Down the configured step, scaled to it.
 pub fn slider_key(mon: usize, setting: Setting, key: &str) -> bool {
     let step = app().map(|a| a.cfg.borrow().general.step.saturating_abs().max(1)).unwrap_or(1);
-    let (lo, hi) = setting.range();
+    let (lo, hi) = range_of(mon, setting);
+    let step = tizen_core::settings::scale_step(step, setting.range(), (lo, hi));
     let f: Box<dyn FnOnce(&'static App)> = match key {
         "up" | "right" => Box::new(move |a| Flyout::nudge(a, mon, setting, 1)),
         "down" | "left" => Box::new(move |a| Flyout::nudge(a, mon, setting, -1)),
@@ -871,7 +878,7 @@ impl Render for Panel {
                         return;
                     }
                     if let Some((mon, setting)) = dragging() {
-                        let v = slider_value(ev.position.x.as_f32(), setting.range());
+                        let v = slider_value(ev.position.x.as_f32(), range_of(mon, setting));
                         later(move |app| app.set_value(mon, setting, v));
                     }
                 });

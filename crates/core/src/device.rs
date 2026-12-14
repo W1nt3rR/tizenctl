@@ -37,7 +37,7 @@ impl std::fmt::Debug for Device {
 }
 
 /// Values that are strings rather than numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Choice {
     PictureMode,
     ColorTone,
@@ -180,17 +180,23 @@ impl Device {
             .ok_or_else(|| Error::Protocol(format!("`{method}` reply has no `{field}`: {result}")))
     }
 
+    fn tizen(s: Setting) -> Result<(&'static str, &'static str)> {
+        s.tizen().ok_or_else(|| Error::Unsupported(format!("Samsung monitors have no {} setting", s.name())))
+    }
+
     pub fn get(&self, s: Setting) -> Result<i64> {
-        let r = self.call(s.method(), Map::new())?;
-        let v = Self::field_of(&r, s.method(), s.field())?;
-        as_i64(&v).ok_or_else(|| Error::Protocol(format!("`{}` is not a number: {v}", s.field())))
+        let (method, field) = Self::tizen(s)?;
+        let r = self.call(method, Map::new())?;
+        let v = Self::field_of(&r, method, field)?;
+        as_i64(&v).ok_or_else(|| Error::Protocol(format!("`{field}` is not a number: {v}")))
     }
 
     /// Sets an absolute value (clamped to the measured range). Returns the value the monitor echoed.
     pub fn set(&self, s: Setting, value: i64) -> Result<i64> {
+        let (method, field) = Self::tizen(s)?;
         let value = s.clamp(value);
-        let r = self.call(s.method(), Self::one(s.field(), json!(value)))?;
-        Ok(r.get(s.field()).and_then(as_i64).unwrap_or(value))
+        let r = self.call(method, Self::one(field, json!(value)))?;
+        Ok(r.get(field).and_then(as_i64).unwrap_or(value))
     }
 
     /// Applies an absolute or relative change, reading first when relative.
@@ -199,7 +205,7 @@ impl Device {
             Target::Rel(_) => Some(self.get(s)?),
             Target::Abs(_) => None,
         };
-        let v = t.resolve(s, current).expect("current is known for relative targets");
+        let v = t.resolve(s.range(), current).expect("current is known for relative targets");
         if current == Some(v) {
             return Ok(v);
         }
@@ -268,7 +274,7 @@ impl Device {
         let mut out = vec![(Setting::Backlight, self.get(Setting::Backlight)?)];
         let video = self.video_states().unwrap_or_default();
         let tv = self.tv_states().unwrap_or_default();
-        for s in Setting::ALL {
+        for s in Setting::TIZEN {
             if let Some((method, field)) = s.snapshot_field() {
                 let src = if method == "getVideoStates" { &video } else { &tv };
                 if let Some(v) = src.get(field).and_then(as_i64) {

@@ -2,12 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tizen_core::config::{self, Channel, Config, FollowPower};
+use tizen_core::ddc::{self, Vcp};
 use tizen_core::discovery::{self, Found, Sweep};
+use tizen_core::mccs::{self, Caps};
 use tizen_core::probe::display_choice;
 use tizen_core::schedule::Runner;
+use tizen_core::settings::{self, scale, scale_step, Range};
 use tizen_core::{autostart, update, Choice, Setting, Target};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -27,7 +31,7 @@ use crate::flyout::{Flyout, Page};
 use crate::osd::Osd;
 use crate::theme::Theme;
 use crate::updater::{self, Updater};
-use crate::worker::{Event, Job, Message, Worker};
+use crate::worker::{self, Event, Job, Message, SharedVcp, Worker};
 use crate::{bus, hotkeys, icon, log};
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -46,6 +50,11 @@ const TIMER_SCHEDULE: usize = 1;
 const TIMER_CONFIG: usize = 2;
 const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
+/// One-shot: look for DDC/CI displays again, after displays changed or the PC woke.
+const TIMER_DISPLAYS: usize = 5;
+/// The 60 s refresh also looks for DDC/CI displays every this many ticks, for
+/// monitors that were off (or had DDC/CI off) at the last look.
+const DETECT_EVERY: u32 = 5;
 
 /// Background rediscovery (SSDP only) while a monitor is offline: first after this
 /// long, then backing off to the maximum while nothing turns up.
@@ -59,9 +68,26 @@ const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 /// Colour tones the G70D accepted when probed. "Natural" reads back as "9" but cannot be set over IP.
 const DEFAULT_COLOR_TONES: &[&str] = &["Standard", "Cool", "Warm1", "Warm2"];
 
+/// How the app talks to a monitor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// A Samsung monitor, over IP Control.
+    #[default]
+    Tizen,
+    /// Any other monitor, over DDC/CI.
+    Ddc,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MonState {
     pub name: String,
+    pub kind: Kind,
+    /// The ranges a DDC/CI monitor reported. Samsung ones use [`Setting::range`].
+    pub ranges: HashMap<Setting, Range>,
+    /// DDC/CI: the settings it has, in panel order, and the values of its lists
+    /// (empty for mute and power, which it has when they are present).
+    pub settings: Vec<Setting>,
+    pub lists: HashMap<Choice, Vec<String>>,
     pub values: HashMap<Setting, i64>,
     pub online: Option<bool>,
     pub offline_since: Option<Instant>,
@@ -87,6 +113,28 @@ impl MonState {
     pub fn usable(&self) -> bool {
         self.online != Some(false) && !self.needs_pair && !self.standby()
     }
+
+    pub fn is_ddc(&self) -> bool {
+        self.kind == Kind::Ddc
+    }
+
+    /// A setting's range on this monitor.
+    pub fn range(&self, s: Setting) -> Range {
+        self.ranges.get(&s).copied().unwrap_or(s.range())
+    }
+
+    /// Whether it has a list setting (every Samsung monitor has them all).
+    pub fn has(&self, c: Choice) -> bool {
+        !self.is_ddc() || self.lists.contains_key(&c)
+    }
+}
+
+/// A DDC/CI display the app found, kept across config reloads.
+#[derive(Clone)]
+pub struct DdcDisplay {
+    pub info: ddc::Info,
+    pub vcp: SharedVcp,
+    pub caps: Caps,
 }
 
 /// Something the user can do, from the menu or the panel.
@@ -146,7 +194,13 @@ pub struct App {
     cfg_stamp: Cell<Option<SystemTime>>,
     cfg_error_stamp: Cell<Option<SystemTime>>,
     pub mons: RefCell<Vec<MonState>>,
-    workers: RefCell<Vec<Worker>>,
+    /// One per monitor, in the same order (none for demo monitors).
+    workers: RefCell<Vec<Option<Worker>>>,
+    ddc: RefCell<Vec<DdcDisplay>>,
+    detecting: Cell<bool>,
+    detect_again: Cell<bool>,
+    detected_once: Cell<bool>,
+    refresh_ticks: Cell<u32>,
     generation: Cell<u32>,
     pub theme: Cell<Theme>,
     icon: Cell<HICON>,
@@ -200,6 +254,11 @@ impl App {
             cfg_error_stamp: Cell::new(None),
             mons: RefCell::new(Vec::new()),
             workers: RefCell::new(Vec::new()),
+            ddc: RefCell::new(Vec::new()),
+            detecting: Cell::new(false),
+            detect_again: Cell::new(false),
+            detected_once: Cell::new(false),
+            refresh_ticks: Cell::new(0),
             generation: Cell::new(0),
             theme: Cell::new(theme),
             icon: Cell::new(HICON::default()),
@@ -220,7 +279,11 @@ impl App {
 
         app.update_icon();
         app.add_tray_icon();
+        if demo() {
+            app.ddc.borrow_mut().push(demo_display());
+        }
         app.apply_config();
+        app.detect_displays();
         unsafe {
             SetTimer(Some(hwnd), TIMER_SCHEDULE, 30_000, None);
             SetTimer(Some(hwnd), TIMER_CONFIG, 2_000, None);
@@ -228,17 +291,12 @@ impl App {
             SetTimer(Some(hwnd), TIMER_UPDATE, updater::FIRST_TICK_MS, None);
         }
         update::cleanup();
+        // With no Samsung monitors, "set up" is offered once the look for DDC/CI
+        // ones is done (see `on_displays`).
         if let Some(e) = cfg_error {
             app.notify("Config file has an error", &e, true, BalloonAction::None);
-        } else if app.cfg.borrow().monitors.is_empty() {
-            app.notify(
-                "No monitors set up yet",
-                "Click here to find and pair your Samsung monitors.",
-                false,
-                BalloonAction::Setup,
-            );
         }
-        log!("started with {} monitor(s)", app.cfg.borrow().monitors.len());
+        log!("started with {} Samsung monitor(s)", app.cfg.borrow().monitors.len());
         app
     }
 
@@ -250,15 +308,19 @@ impl App {
         // Workers
         let gen = self.generation.get() + 1;
         self.generation.set(gen);
-        for w in self.workers.borrow_mut().drain(..) {
+        for w in self.workers.borrow_mut().drain(..).flatten() {
             w.stop();
         }
+        let displays = self.ddc.borrow().clone();
         {
             let old = self.mons.borrow().clone();
             let mut mons = self.mons.borrow_mut();
             mons.clear();
+            let previous = |name: &str, kind: Kind| {
+                old.iter().find(|o| o.kind == kind && o.name.eq_ignore_ascii_case(name)).cloned().unwrap_or_default()
+            };
             for m in &cfg.monitors {
-                let mut st = old.iter().find(|o| o.name.eq_ignore_ascii_case(&m.name)).cloned().unwrap_or_default();
+                let mut st = previous(&m.name, Kind::Tizen);
                 st.name = m.name.clone();
                 st.needs_pair = !m.is_paired();
                 st.pair_warned = st.needs_pair;
@@ -267,19 +329,33 @@ impl App {
                 }
                 mons.push(st);
             }
+            for d in &displays {
+                let mut st = previous(&d.info.name, Kind::Ddc);
+                st.name = d.info.name.clone();
+                st.kind = Kind::Ddc;
+                st.settings = worker::ddc_settings(&d.caps);
+                st.lists = ddc_lists(&d.caps);
+                mons.push(st);
+            }
         }
-        if !demo() {
+        {
             let mut workers = self.workers.borrow_mut();
             for (i, m) in cfg.monitors.iter().enumerate() {
-                let w = Worker::spawn(m.clone(), i, gen);
-                w.job(Job::RefreshFull);
+                let w = (!demo()).then(|| Worker::spawn(m.clone(), i, gen));
                 workers.push(w);
+            }
+            for d in &displays {
+                let i = workers.len();
+                workers.push(Some(Worker::spawn_ddc(&d.info.name, Arc::clone(&d.vcp), d.caps.clone(), i, gen)));
+            }
+            for w in workers.iter().flatten() {
+                w.job(Job::RefreshFull);
             }
         }
         self.register_hotkeys(&cfg);
         self.register_power(&cfg);
         self.runner.borrow_mut().reset();
-        self.flyout.clamp_page(cfg.monitors.len());
+        self.flyout.clamp_page(self.mons.borrow().len());
         self.update_tooltip();
         self.flyout.relayout();
     }
@@ -296,6 +372,8 @@ impl App {
                     log!("config reloaded");
                     *self.cfg.borrow_mut() = c;
                     self.apply_config();
+                    // DDC/CI names and hidden displays come from the config.
+                    self.detect_displays();
                 }
             }
             Err(e) => {
@@ -327,6 +405,7 @@ impl App {
                 if changed_on_disk {
                     log!("config had changed on disk; reloaded");
                     self.apply_config();
+                    self.detect_displays();
                 }
                 changed_on_disk
             }
@@ -376,11 +455,7 @@ impl App {
         let theme = Theme::current();
         self.theme.set(theme);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
-        let dim = {
-            let mons = self.mons.borrow();
-            let vals: Vec<i64> = mons.iter().filter_map(|m| m.values.get(&Setting::Backlight).copied()).collect();
-            !vals.is_empty() && vals.iter().all(|v| *v < 17)
-        };
+        let dim = self.all_dim();
         if let Some(h) = icon::sun(size, theme.taskbar_dark, dim) {
             let old = self.icon.replace(h);
             let mut nid = self.nid();
@@ -432,14 +507,19 @@ impl App {
     fn update_icon_if_needed(&self) {
         // Cheap enough to just rebuild; icons are tiny.
         thread_local!(static LAST: Cell<Option<bool>> = const { Cell::new(None) });
-        let dim = {
-            let mons = self.mons.borrow();
-            let vals: Vec<i64> = mons.iter().filter_map(|m| m.values.get(&Setting::Backlight).copied()).collect();
-            !vals.is_empty() && vals.iter().all(|v| *v < 17)
-        };
+        let dim = self.all_dim();
         if LAST.with(|l| l.replace(Some(dim))) != Some(dim) {
             self.update_icon();
         }
+    }
+
+    /// Every monitor below a third of its brightness: the icon shows a dim sun.
+    fn all_dim(&self) -> bool {
+        let mons = self.mons.borrow();
+        let b = Setting::Backlight;
+        let vals: Vec<i64> =
+            mons.iter().filter_map(|m| m.values.get(&b).map(|&v| scale(v, m.range(b), b.range()))).collect();
+        !vals.is_empty() && vals.iter().all(|v| *v < 17)
     }
 
     pub fn notify(&self, title: &str, text: &str, warning: bool, action: BalloonAction) {
@@ -504,14 +584,16 @@ impl App {
 
     // ---------- changing values ----------
 
-    /// Relative change on every usable monitor (hotkeys, wheel).
+    /// Relative change on every usable monitor (hotkeys, wheel). `delta` is on the
+    /// Samsung scale; others move by the same fraction of theirs.
     pub fn adjust_all(&self, s: Setting, delta: i64) {
-        let n = self.mons.borrow().len();
-        for i in 0..n {
-            self.adjust(i, s, delta);
+        let deltas: Vec<i64> = self.mons.borrow().iter().map(|m| scale_step(delta, s.range(), m.range(s))).collect();
+        for (i, d) in deltas.into_iter().enumerate() {
+            self.adjust(i, s, d);
         }
     }
 
+    /// Relative change on one monitor, on its own scale.
     pub fn adjust(&self, i: usize, s: Setting, delta: i64) {
         {
             let mut mons = self.mons.borrow_mut();
@@ -532,36 +614,44 @@ impl App {
             // timed out), and a success marks it online again.
             if m.online != Some(false) {
                 if let Some(v) = m.values.get(&s).copied() {
-                    m.values.insert(s, s.step(v, delta));
+                    m.values.insert(s, settings::step(v, delta, m.range(s)));
                 }
             }
         }
-        if let Some(w) = self.workers.borrow().get(i) {
-            w.set(s, Target::Rel(delta));
-        }
+        self.send(i, s, Target::Rel(delta));
         self.after_user_change(i, s);
     }
 
-    /// Absolute value from a slider. With linking, backlight moves on every monitor.
+    /// Absolute value from a slider, on monitor `i`'s scale. With linking,
+    /// backlight moves on every monitor, to the same fraction of its own scale.
     pub fn set_value(&self, i: usize, s: Setting, v: i64) {
-        let v = s.clamp(v);
-        let targets: Vec<usize> = if s == Setting::Backlight && self.cfg.borrow().general.link {
-            (0..self.mons.borrow().len()).filter(|&j| self.mons.borrow()[j].usable() || j == i).collect()
+        let Some(from) = self.mons.borrow().get(i).map(|m| m.range(s)) else { return };
+        let v = settings::clamp(v, from);
+        let targets: Vec<(usize, i64)> = if s == Setting::Backlight && self.cfg.borrow().general.link {
+            let mons = self.mons.borrow();
+            (0..mons.len())
+                .filter(|&j| mons[j].usable() || j == i)
+                .map(|j| (j, if j == i { v } else { scale(v, from, mons[j].range(s)) }))
+                .collect()
         } else {
-            vec![i]
+            vec![(i, v)]
         };
-        for j in targets {
+        for (j, v) in targets {
             let changed = {
                 let mut mons = self.mons.borrow_mut();
                 let m = &mut mons[j];
                 m.values.insert(s, v) != Some(v)
             };
             if changed {
-                if let Some(w) = self.workers.borrow().get(j) {
-                    w.set(s, Target::Abs(v));
-                }
+                self.send(j, s, Target::Abs(v));
                 self.after_user_change(j, s);
             }
+        }
+    }
+
+    fn send(&self, i: usize, s: Setting, t: Target) {
+        if let Some(Some(w)) = self.workers.borrow().get(i) {
+            w.set(s, t);
         }
     }
 
@@ -580,14 +670,77 @@ impl App {
     }
 
     pub fn job(&self, i: usize, j: Job) {
-        if let Some(w) = self.workers.borrow().get(i) {
+        if let Some(Some(w)) = self.workers.borrow().get(i) {
             w.job(j);
         }
     }
 
     pub fn refresh_all(&self, full: bool) {
-        for w in self.workers.borrow().iter() {
+        for w in self.workers.borrow().iter().flatten() {
             w.job(if full { Job::RefreshFull } else { Job::RefreshQuick });
+        }
+    }
+
+    // ---------- DDC/CI displays ----------
+
+    /// Looks for DDC/CI displays in the background; [`App::on_displays`] gets the
+    /// result. Capabilities already read are kept, as reading them takes seconds.
+    fn detect_displays(&self) {
+        if demo() {
+            return;
+        }
+        if self.detecting.replace(true) {
+            self.detect_again.set(true);
+            return;
+        }
+        let cfg = self.cfg.borrow().clone();
+        let known: HashMap<String, Caps> = self
+            .ddc
+            .borrow()
+            .iter()
+            .filter(|d| !d.caps.vcp.is_empty())
+            .map(|d| (d.info.id.clone(), d.caps.clone()))
+            .collect();
+        std::thread::spawn(move || {
+            let found = ddc::displays(&cfg, false)
+                .into_iter()
+                .map(|d| {
+                    let caps = known
+                        .get(&d.info.id)
+                        .cloned()
+                        .unwrap_or_else(|| d.capabilities().map(|s| Caps::parse(&s)).unwrap_or_default());
+                    DdcDisplay { info: d.info.clone(), vcp: Arc::new(d), caps }
+                })
+                .collect();
+            bus::post(bus::Msg::Displays(found));
+        });
+    }
+
+    pub fn on_displays(&self, found: Vec<DdcDisplay>) {
+        self.detecting.set(false);
+        let first = !self.detected_once.replace(true);
+        let same = {
+            let old = self.ddc.borrow();
+            old.len() == found.len() && old.iter().zip(&found).all(|(a, b)| a.info == b.info)
+        };
+        if !same || first {
+            let names: Vec<String> = found.iter().map(|d| format!("{} ({})", d.info.name, d.info.model)).collect();
+            log!("DDC/CI monitors: {}", if names.is_empty() { "none".into() } else { names.join(", ") });
+        }
+        if !same {
+            *self.ddc.borrow_mut() = found;
+            self.apply_config();
+        }
+        if first && self.mons.borrow().is_empty() {
+            self.notify(
+                "No monitors set up yet",
+                "No monitor answers DDC/CI. Click here to find and pair your Samsung monitors.",
+                false,
+                BalloonAction::Setup,
+            );
+        }
+        if self.detect_again.replace(false) {
+            self.detect_displays();
         }
     }
 
@@ -629,6 +782,7 @@ impl App {
                     for (k, v) in s.values {
                         m.values.insert(k, v);
                     }
+                    m.ranges.extend(s.ranges);
                     m.power = s.power;
                     m.input = s.input;
                     m.picture_mode = s.picture_mode;
@@ -728,11 +882,12 @@ impl App {
         for (name, v) in due {
             let idx = self.mons.borrow().iter().position(|m| m.name == name);
             if let Some(i) = idx {
+                // The schedule's values are on the Samsung scale.
+                let b = Setting::Backlight;
+                let v = scale(v, b.range(), self.mons.borrow()[i].range(b));
                 log!("schedule: {name} -> {v}");
-                self.mons.borrow_mut()[i].values.insert(Setting::Backlight, v);
-                if let Some(w) = self.workers.borrow().get(i) {
-                    w.set(Setting::Backlight, Target::Abs(v));
-                }
+                self.mons.borrow_mut()[i].values.insert(b, v);
+                self.send(i, b, Target::Abs(v));
             }
         }
         self.update_tooltip();
@@ -809,11 +964,17 @@ impl App {
         }
     }
 
-    fn power_all(&self, on: bool, why: &str) {
+    /// Every monitor on or off. Following the PC leaves DDC/CI monitors alone:
+    /// Windows already blanks them, and one switched off over DDC/CI might not come
+    /// back when the PC wakes. The panel's buttons switch them too.
+    fn power_all(&self, on: bool, why: &str, ddc_too: bool) {
         log!("power {} all monitors ({why})", if on { "on" } else { "off" });
         let wol = self.cfg.borrow().general.wake_on_lan;
-        let n = self.workers.borrow().len();
-        for i in 0..n {
+        let targets: Vec<usize> = {
+            let mons = self.mons.borrow();
+            (0..mons.len()).filter(|&i| !mons[i].is_ddc() || (ddc_too && mons[i].has(Choice::Power))).collect()
+        };
+        for i in targets {
             self.job(i, if on { Job::PowerOn { wol } } else { Job::PowerOff });
         }
     }
@@ -842,9 +1003,11 @@ impl App {
             PBT_APMRESUMEAUTOMATIC => {
                 self.runner.borrow_mut().reset();
                 self.refresh_all(true);
+                // Displays wake slowly: look for DDC/CI ones once they have.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, 5_000, None) };
             }
             // Sent only when a person woke the PC.
-            PBT_APMRESUMESUSPEND if follow != FollowPower::Off => self.power_all(true, "PC resumed by the user"),
+            PBT_APMRESUMESUSPEND if follow != FollowPower::Off => self.power_all(true, "PC resumed by the user", false),
             PBT_POWERSETTINGCHANGE if follow == FollowPower::Display => {
                 let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
                 if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE {
@@ -858,8 +1021,8 @@ impl App {
                     return;
                 }
                 match state {
-                    0 => self.power_all(false, "Windows turned displays off"),
-                    1 => self.power_all(true, "Windows turned displays on"),
+                    0 => self.power_all(false, "Windows turned displays off", false),
+                    1 => self.power_all(true, "Windows turned displays on", false),
                     _ => {}
                 }
             }
@@ -870,8 +1033,11 @@ impl App {
     // ---------- rediscovery when a monitor's IP changes ----------
 
     fn maybe_rediscover(&self) {
-        let stale =
-            self.mons.borrow().iter().any(|m| m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
+        let stale = self
+            .mons
+            .borrow()
+            .iter()
+            .any(|m| !m.is_ddc() && m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
         let has_duid = self.cfg.borrow().monitors.iter().any(|m| !m.duid.is_empty());
         let recent = self.last_discovery.get().is_some_and(|t| t.elapsed() < self.discovery_interval.get());
         if !stale || !has_duid || recent || self.discovering.get() {
@@ -947,8 +1113,25 @@ impl App {
     pub fn choices(&self, i: usize, c: Choice) -> Vec<ChoiceItem> {
         let cfg = self.cfg.borrow();
         let mons = self.mons.borrow();
-        let (Some(m), Some(st)) = (cfg.monitors.get(i), mons.get(i)) else { return Vec::new() };
         let item = |value: String, label: String, current: bool| ChoiceItem { value, label, current };
+        if let (Some(st), Some(code)) = (mons.get(i).filter(|m| m.is_ddc()), mccs::choice_code(c)) {
+            let current = match c {
+                Choice::Input => st.input.as_deref(),
+                Choice::PictureMode => st.picture_mode.as_deref(),
+                Choice::ColorTone => st.color_tone.as_deref(),
+                _ => None,
+            };
+            let label =
+                |v: &str| mccs::value_for(code, v).map_or_else(|| v.to_string(), |x| mccs::value_label(code, x));
+            return st
+                .lists
+                .get(&c)
+                .into_iter()
+                .flatten()
+                .map(|v| item(v.clone(), label(v), current == Some(v)))
+                .collect();
+        }
+        let (Some(m), Some(st)) = (cfg.monitors.get(i), mons.get(i)) else { return Vec::new() };
         match c {
             Choice::Input => m
                 .inputs_or_default()
@@ -1052,8 +1235,8 @@ impl App {
             Action::Quit => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
-            Action::AllOn => self.power_all(true, "menu"),
-            Action::AllOff => self.power_all(false, "menu"),
+            Action::AllOn => self.power_all(true, "panel", true),
+            Action::AllOff => self.power_all(false, "panel", true),
             Action::PowerOn(i) => {
                 let wol = self.cfg.borrow().general.wake_on_lan;
                 self.job(i, Job::PowerOn { wol });
@@ -1067,9 +1250,10 @@ impl App {
             Action::Choose(i, c, k) => {
                 let Some(item) = self.choices(i, c).into_iter().nth(k) else { return };
                 self.job(i, Job::SetChoice(c, item.value));
-                if matches!(c, Choice::PictureMode | Choice::Input) {
+                let ddc = self.mons.borrow().get(i).is_some_and(MonState::is_ddc);
+                if ddc || matches!(c, Choice::PictureMode | Choice::Input) {
                     // Backlight is stored per picture mode, and picture settings can
-                    // be per input: re-read everything after.
+                    // be per input (or, over DDC/CI, per preset): re-read everything after.
                     self.job(i, Job::RefreshFull);
                 }
             }
@@ -1125,7 +1309,7 @@ impl App {
     }
 
     pub fn shutdown(&self) {
-        for w in self.workers.borrow_mut().drain(..) {
+        for w in self.workers.borrow_mut().drain(..).flatten() {
             w.stop();
         }
         self.remove_tray_icon();
@@ -1160,6 +1344,30 @@ fn demo_state(i: usize, st: &mut MonState) {
     st.picture_mode = Some("Standard".into());
     st.color_tone = Some("Warm1".into());
     st.input = Some("HDMI1".into());
+}
+
+/// A pretend DDC/CI monitor for demo mode, with a real worker behind it.
+fn demo_display() -> DdcDisplay {
+    let fake = ddc::FakeDisplay::new();
+    let caps = Caps::parse(&fake.capabilities().unwrap_or_default());
+    let info = ddc::Info { id: "DEMO".into(), name: "Demo DDC".into(), model: caps.model.clone() };
+    DdcDisplay { info, vcp: Arc::new(fake), caps }
+}
+
+/// The values a DDC/CI monitor lists for each list setting. Mute and power are
+/// there (with no values) when it has them.
+fn ddc_lists(caps: &Caps) -> HashMap<Choice, Vec<String>> {
+    caps.choices()
+        .into_iter()
+        .map(|c| {
+            let code = mccs::choice_code(c).expect("a list setting");
+            let values = match c {
+                Choice::Mute | Choice::Power => Vec::new(),
+                _ => caps.values(code).iter().map(|&v| mccs::value_name(code, v)).collect(),
+            };
+            (c, values)
+        })
+        .collect()
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -1257,7 +1465,20 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.check_config_file();
                     app.maybe_rediscover();
                 }
-                TIMER_REFRESH => app.refresh_all(false),
+                TIMER_REFRESH => {
+                    app.refresh_all(false);
+                    let n = app.refresh_ticks.get() + 1;
+                    app.refresh_ticks.set(n);
+                    if n % DETECT_EVERY == 0 {
+                        app.detect_displays();
+                    }
+                }
+                TIMER_DISPLAYS => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_DISPLAYS);
+                    }
+                    app.detect_displays();
+                }
                 TIMER_UPDATE => {
                     unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::TICK_MS, None) };
                     app.updater.tick(app);
@@ -1269,6 +1490,11 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_POWERBROADCAST => {
             app.on_power(wp, lp);
             LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            // Monitors were plugged in or out, or rearranged: look again once it settles.
+            unsafe { SetTimer(Some(hwnd), TIMER_DISPLAYS, 2_000, None) };
+            LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             // Light/dark mode or the accent colour may have changed.

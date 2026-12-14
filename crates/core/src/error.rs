@@ -45,6 +45,13 @@ pub enum Error {
     #[error("config: {0}")]
     Config(String),
 
+    /// A DDC/CI read or write failed: the monitor didn't answer, or answered garbage.
+    #[error("{display} did not answer over DDC/CI ({message})")]
+    Ddc { display: String, message: String },
+
+    #[error("{0}")]
+    Unsupported(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -55,9 +62,9 @@ impl Error {
         matches!(self, Error::Unreachable { .. } | Error::Timeout { .. } | Error::Http(_))
     }
 
-    /// The monitor is off or not on the network.
+    /// The monitor is off, not on the network, or not answering DDC/CI.
     pub fn is_offline(&self) -> bool {
-        matches!(self, Error::Unreachable { .. } | Error::Timeout { .. })
+        matches!(self, Error::Unreachable { .. } | Error::Timeout { .. } | Error::Ddc { .. })
     }
 
     pub fn needs_pairing(&self) -> bool {

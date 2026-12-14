@@ -2,7 +2,8 @@
 
 Guide for coding agents (and people) working on **tizenctl**. It controls the real
 backlight and picture settings of Samsung Tizen smart monitors (Odyssey G70D) from Windows,
-using Samsung's local "IP Control" JSON-RPC API. Monitors like these ignore DDC/CI.
+using Samsung's local "IP Control" JSON-RPC API. Monitors like these ignore DDC/CI. Every
+other monitor is controlled over DDC/CI.
 User-facing docs are in [README.md](README.md); this file holds the rules and the map.
 
 ## Commands
@@ -25,7 +26,11 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   following and hotkeys. "Start with Windows" still writes the real HKCU Run key.
 - **Looking at the panel without monitors** (debug builds only):
   - `TIZENCTL_TRAY_DEMO=1` gives the configured monitors sample values and starts no
-    workers. The first two are on, the third is offline and the fourth is not paired.
+    workers for them. The first two are on, the third is offline and the fourth is not
+    paired. It also adds "Demo DDC", a pretend DDC/CI monitor (`ddc::FakeDisplay`) with a
+    real worker, and doesn't look for real DDC/CI monitors.
+  - There is no DDC/CI monitor on the development PC (the G70Ds refuse it), so DDC/CI
+    changes are tested against `FakeDisplay` and the demo, then released as a beta.
   - `TIZENCTL_TRAY_THEME=light|dark` and `TIZENCTL_TRAY_SEED=RRGGBB` override the Windows
     mode and accent colour.
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
@@ -43,7 +48,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 |---|---|
 | [crates/levels](crates/levels/src/lib.rs) | `add`/`clamp`/`step` arithmetic for setting values. No dependencies, formally verified (see below). |
 | [crates/core](crates/core/src/lib.rs) | Library `tizen_core`, used by both executables. |
-| [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input… |
+| [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input, vcp… [mon.rs](crates/cli/src/mon.rs) puts Samsung and DDC/CI monitors behind one type. |
 | [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: a Win32 app (tray icon, hotkeys, power events) whose panel and indicator are [GPUI](https://gpui.rs) windows. |
 | [installer/tizenctl.iss](installer/tizenctl.iss) | Inno Setup installer script. |
 | [.github/workflows/build.yml](.github/workflows/build.yml) | Windows test/build, and the release on `v*` tags. |
@@ -68,6 +73,10 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `schedule.rs`: time-of-day and sunrise/sunset schedule with fades. Pure logic, plus the
   `Runner`.
 - `probe.rs`: capability checks. `pending.rs`: latest-wins coalescing of requests.
+- `ddc.rs`: DDC/CI monitors through dxva2: finding and naming them, VCP reads and writes
+  (retried, 50 ms apart, under a per-display lock), the `Vcp` trait and `FakeDisplay`.
+- `mccs.rs`: the VCP codes tizenctl uses and the names of their values, and the
+  capabilities-string parser.
 - `autostart.rs`: the HKCU Run key. `registry.rs`: reading registry strings.
 - `update.rs`: updates from GitHub releases. It checks, downloads, verifies against
   `SHA256SUMS.txt`, runs the installer or swaps a portable copy's exes, and cleans up.
@@ -80,7 +89,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   `Action` (everything the menu and the panel can do) and the short right-click menu.
 - `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
   text.
-- `worker.rs`: one thread per monitor.
+- `worker.rs`: one thread per monitor: `run` for IP Control, `run_ddc` for DDC/CI.
 - `bus.rs`: results from background threads (workers, rediscovery, updates), delivered
   to the app on the UI thread.
 - `flyout.rs`: the panel window (GPUI): the `Cmd` channel between the app and GPUI,
@@ -112,6 +121,9 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
     restore it.
   - Never re-pair a monitor unless its token was rejected. Each monitor has one token slot,
     and pairing again signs other tools out.
+  - Over DDC/CI, only write the codes in `mccs::CODES` (`Display::set` refuses others).
+    Never send factory reset (04, 05, 06, 08), degauss (01), save settings (B0) or OSD
+    lock (CA). DDC/CI power off may need the monitor's own button to undo.
 - **Don't stop or replace the user's installed tray app**
   (`C:\Program Files\tizenctl\tizenctl-tray.exe`) without asking. To try a build, run a
   separate instance (see Commands).
@@ -168,6 +180,13 @@ Code rules:
       find the tray app by it).
   - The tray app restarts itself with `--wait-pid <old pid>`, so the new instance waits
     for the old one to exit.
+- **Scales:** Samsung settings use `Setting::range`; a DDC/CI monitor reports its own
+  range per setting (`MonState::range`). The config's `step` and schedule values are on
+  the Samsung 0–50 scale and are converted with `settings::scale`/`scale_step`, as are
+  synced sliders. Never compare or copy raw values between monitors.
+- **DDC/CI displays** are found by `ddc::displays` (the tray in the background, the CLI
+  with `quick` set) and named from their EDID, or from `[[ddc]]` in the config. Leave them
+  out of following the PC's power: Windows already blanks them.
 - **Tray UI:**
   - The right-click menu stays at Open, Settings, About and Exit (plus "Update to X and
     restart"). New features go in the panel: add an `Action` in `app.rs` and a `Row` (or

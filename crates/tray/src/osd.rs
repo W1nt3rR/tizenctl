@@ -202,7 +202,7 @@ impl Render for OsdView {
             } else {
                 v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())
             };
-            let pct = v.map_or(0, |v| (v * 100 / Setting::Backlight.range().1.max(1)).clamp(0, 100) as u8);
+            let pct = v.map_or(0, |v| tizen_core::settings::scale(v, m.range(Setting::Backlight), (0, 100)) as u8);
             div()
                 .h(px(ROW))
                 .px(px(16.0))

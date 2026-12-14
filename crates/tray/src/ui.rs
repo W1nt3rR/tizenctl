@@ -1051,11 +1051,11 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
     if !s.enabled {
         return el;
     }
-    let (mon, setting) = (s.mon, s.setting);
+    let (mon, setting, range) = (s.mon, s.setting, s.range);
     el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
         cx.stop_propagation();
         window.prevent_default();
-        flyout::start_drag(mon, setting, slider_value(ev.position.x.as_f32(), setting.range()));
+        flyout::start_drag(mon, setting, slider_value(ev.position.x.as_f32(), range));
     })
     .on_scroll(move |ev, _, cx| {
         cx.stop_propagation();

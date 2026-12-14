@@ -67,6 +67,11 @@ impl NamedLock {
         NamedLock::acquire(&mutex_name("power", host), timeout)
     }
 
+    /// Serialises DDC/CI commands to one display, by its id.
+    pub fn display(id: &str, timeout: Duration) -> NamedLock {
+        NamedLock::acquire(&mutex_name("ddc", id), timeout)
+    }
+
     /// Serialises load-modify-save of the config file between the CLI and the tray.
     pub fn config(timeout: Duration) -> NamedLock {
         NamedLock::acquire(&mutex_name("config", "file"), timeout)

@@ -59,7 +59,7 @@ fn all_getters_answer() {
     for m in &cfg.monitors {
         let d = m.device().unwrap();
         let values = d.read_all().unwrap();
-        assert_eq!(values.len(), Setting::ALL.len(), "{}: {values:?}", m.name);
+        assert_eq!(values.len(), Setting::TIZEN.len(), "{}: {values:?}", m.name);
         for (s, v) in values {
             let (lo, hi) = s.range();
             assert!((lo..=hi).contains(&v), "{}: {s} = {v} outside {lo}..{hi}", m.name);

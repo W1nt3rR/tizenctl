@@ -1,14 +1,18 @@
 //! One background thread per monitor. Requests never overlap for a monitor
 //! (it resets overlapping connections), slider drags are coalesced latest-wins,
-//! and both monitors run in parallel.
+//! and monitors run in parallel. Samsung monitors talk IP Control ([`run`]),
+//! others DDC/CI ([`run_ddc`]); both send the same events.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tizen_core::ddc::{self, Vcp};
+use tizen_core::mccs::Caps;
 use tizen_core::pending::Pending;
 use tizen_core::power::{self, WakeOutcome};
+use tizen_core::settings::Range;
 use tizen_core::{Choice, Device, Error, Monitor, Setting, Target};
 
 use crate::bus;
@@ -28,9 +32,14 @@ pub enum Job {
     Reboot,
 }
 
+/// A DDC/CI display shared by its worker and the app (which keeps it across restarts).
+pub type SharedVcp = Arc<dyn Vcp + Sync>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub values: Vec<(Setting, i64)>,
+    /// Each value's range, when it isn't Samsung's (DDC/CI monitors report their own).
+    pub ranges: Vec<(Setting, Range)>,
     pub power: Option<String>,
     pub input: Option<String>,
     pub picture_mode: Option<String>,
@@ -110,6 +119,20 @@ impl Worker {
         Worker { shared, thread: Some(thread) }
     }
 
+    /// A worker for a DDC/CI display. `caps` says what it has.
+    pub fn spawn_ddc(name: &str, vcp: SharedVcp, caps: Caps, index: usize, generation: u32) -> Worker {
+        let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        let s2 = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name(format!("ddc-{name}"))
+            .spawn(move || {
+                let post = |event: Event| bus::post(bus::Msg::Worker(Message { generation, index, event }));
+                run_ddc(&*vcp, &caps, &s2, post)
+            })
+            .expect("spawn worker");
+        Worker { shared, thread: Some(thread) }
+    }
+
     pub fn set(&self, s: Setting, t: Target) {
         let (m, cv) = &*self.shared;
         m.lock().unwrap().pending.push(s, t);
@@ -142,6 +165,25 @@ enum Work {
     Job(Job),
 }
 
+/// Waits for the next thing to do: a value first (drags stay responsive), then
+/// queued jobs in order. None once the worker is stopped.
+fn next_work((lock, cv): &(Mutex<Shared>, Condvar)) -> Option<Work> {
+    let mut g = lock.lock().unwrap();
+    loop {
+        if g.quit {
+            return None;
+        }
+        if let Some((s, t)) = g.pending.take() {
+            return Some(Work::Set(s, t));
+        }
+        if let Some(j) = g.jobs.pop_front() {
+            g.running = Some(j.clone());
+            return Some(Work::Job(j));
+        }
+        g = cv.wait(g).unwrap();
+    }
+}
+
 type Known = HashMap<Setting, (i64, Instant)>;
 
 /// How long a value read from the monitor is trusted as the base for relative steps.
@@ -165,24 +207,8 @@ fn run(monitor: Monitor, index: usize, generation: u32, shared: Arc<(Mutex<Share
     // Last value seen per setting. Relative steps trust it only briefly, because the
     // monitor's own remote, the CLI or a picture-mode change can move values behind our back.
     let mut known: Known = HashMap::new();
-    let (lock, cv) = &*shared;
-    loop {
-        let work = {
-            let mut g = lock.lock().unwrap();
-            loop {
-                if g.quit {
-                    return;
-                }
-                if let Some((s, t)) = g.pending.take() {
-                    break Work::Set(s, t);
-                }
-                if let Some(j) = g.jobs.pop_front() {
-                    g.running = Some(j.clone());
-                    break Work::Job(j);
-                }
-                g = cv.wait(g).unwrap();
-            }
-        };
+    let (lock, _) = &*shared;
+    while let Some(work) = next_work(&shared) {
         // Checked while a power-on waits. Giving up clears `running` in the same
         // step, so a power-on asked for right after is queued, not taken as a duplicate.
         let cancelled = || {
@@ -208,7 +234,7 @@ fn run(monitor: Monitor, index: usize, generation: u32, shared: Arc<(Mutex<Share
                     },
                     Target::Abs(_) => None,
                 };
-                let Some(v) = t.resolve(s, current) else { continue };
+                let Some(v) = t.resolve(s.range(), current) else { continue };
                 match dev.set(s, v) {
                     Ok(v) => {
                         known.insert(s, (v, Instant::now()));
@@ -234,6 +260,128 @@ fn run(monitor: Monitor, index: usize, generation: u32, shared: Arc<(Mutex<Share
             }
         }
     }
+}
+
+/// A DDC/CI display's worker. Like [`run`], but the monitor reports each setting's
+/// range, has no pairing and no network, and power is a plain on/off value.
+fn run_ddc(vcp: &dyn Vcp, caps: &Caps, shared: &(Mutex<Shared>, Condvar), post: impl Fn(Event)) {
+    let mut known: Known = HashMap::new();
+    let mut ranges: HashMap<Setting, Range> = HashMap::new();
+    while let Some(work) = next_work(shared) {
+        match work {
+            Work::Set(s, t) => {
+                let fresh = known.get(&s).filter(|(_, at)| at.elapsed() < FRESH).map(|(v, _)| *v);
+                let (current, range) = match (t, fresh, ranges.get(&s).copied()) {
+                    (Target::Abs(_), _, Some(r)) => (None, r),
+                    (Target::Rel(_), Some(v), Some(r)) => (Some(v), r),
+                    _ => match ddc::get_level(vcp, s) {
+                        Ok((v, r)) => {
+                            ranges.insert(s, r);
+                            (Some(v), r)
+                        }
+                        Err(e) => {
+                            post(error_event(s.name(), &e));
+                            continue;
+                        }
+                    },
+                };
+                let Some(v) = t.resolve(range, current) else { continue };
+                match ddc::set_level(vcp, s, v, range) {
+                    Ok(v) => {
+                        known.insert(s, (v, Instant::now()));
+                        post(Event::Value(s, v));
+                    }
+                    Err(e) => {
+                        known.remove(&s);
+                        post(error_event(s.name(), &e));
+                        if let Ok((v, _)) = ddc::get_level(vcp, s) {
+                            known.insert(s, (v, Instant::now()));
+                            post(Event::Value(s, v));
+                        }
+                    }
+                }
+            }
+            Work::Job(j) => {
+                match ddc_job(vcp, caps, &j, &mut known, &mut ranges) {
+                    Ok(events) => events.into_iter().for_each(&post),
+                    Err(e) => post(error_event(job_name(&j), &e)),
+                }
+                shared.0.lock().unwrap().running = None;
+            }
+        }
+    }
+}
+
+/// The settings a DDC/CI display has. One that told us nothing still answered a
+/// brightness read, or it wouldn't be listed.
+pub fn ddc_settings(caps: &Caps) -> Vec<Setting> {
+    let s = caps.settings();
+    if s.is_empty() {
+        vec![Setting::Backlight]
+    } else {
+        s
+    }
+}
+
+fn ddc_job(
+    vcp: &dyn Vcp,
+    caps: &Caps,
+    j: &Job,
+    known: &mut Known,
+    ranges: &mut HashMap<Setting, Range>,
+) -> Result<Vec<Event>, Error> {
+    Ok(match j {
+        Job::RefreshQuick => {
+            let (v, r) = ddc::get_level(vcp, Setting::Backlight)?;
+            known.insert(Setting::Backlight, (v, Instant::now()));
+            ranges.insert(Setting::Backlight, r);
+            vec![Event::Value(Setting::Backlight, v)]
+        }
+        Job::RefreshFull => {
+            // Brightness must answer; another setting that doesn't is left out.
+            let (b, r) = ddc::get_level(vcp, Setting::Backlight)?;
+            let now = Instant::now();
+            known.clear();
+            let mut snap = Snapshot { power: Some("powerOn".into()), ..Default::default() };
+            for s in ddc_settings(caps) {
+                let level = if s == Setting::Backlight { Ok((b, r)) } else { ddc::get_level(vcp, s) };
+                if let Ok((v, r)) = level {
+                    known.insert(s, (v, now));
+                    ranges.insert(s, r);
+                    snap.values.push((s, v));
+                    snap.ranges.push((s, r));
+                }
+            }
+            for c in caps.choices() {
+                let Ok(v) = ddc::get_choice(vcp, c) else { continue };
+                match c {
+                    Choice::Power => snap.power = Some(v),
+                    Choice::Input => snap.input = Some(v),
+                    Choice::PictureMode => snap.picture_mode = Some(v),
+                    Choice::ColorTone => snap.color_tone = Some(v),
+                    Choice::Mute => snap.mute = Some(v == "muteOn"),
+                    Choice::EnergySaving => {}
+                }
+            }
+            vec![Event::Snapshot(snap)]
+        }
+        Job::SetChoice(c, v) => {
+            // A preset or mode can change the levels: re-read them before stepping.
+            known.clear();
+            vec![Event::Choice(*c, ddc::set_choice(vcp, *c, v)?)]
+        }
+        Job::Mute(on) => vec![Event::Mute(ddc::set_mute(vcp, *on)?)],
+        Job::PowerOn { .. } => {
+            ddc::set_power(vcp, true, caps)?;
+            known.clear();
+            vec![Event::PowerDone("powerOn".into())]
+        }
+        Job::PowerOff => {
+            ddc::set_power(vcp, false, caps)?;
+            vec![Event::PowerDone("powerOff".into())]
+        }
+        Job::Reboot => return Err(Error::Unsupported("DDC/CI monitors can't be restarted".into())),
+    })
 }
 
 fn job_name(j: &Job) -> &'static str {
@@ -308,6 +456,7 @@ fn do_job(
                 color_tone: dev.get_choice(Choice::ColorTone).ok(),
                 mute: s("mute").map(|m| m == "muteOn"),
                 energy_saving: dev.get_choice(Choice::EnergySaving).ok(),
+                ranges: Vec::new(),
             })]
         }
         Job::SetChoice(c, v) => {
@@ -383,6 +532,68 @@ mod tests {
         assert_eq!(kinds(&s), ["quick", "on"]);
         s.push(Job::PowerOff);
         assert_eq!(kinds(&s), ["quick", "off"]);
+    }
+
+    /// Runs a DDC/CI worker on a fake display: queues `jobs`, waits for `n` events.
+    fn ddc_events(fake: &ddc::FakeDisplay, work: impl FnOnce(&mut Shared), n: usize) -> Vec<Event> {
+        // From a fresh fake: `fake` may already be offline.
+        let caps = Caps::parse(&ddc::FakeDisplay::new().capabilities().unwrap());
+        let shared = (Mutex::new(Shared::default()), Condvar::new());
+        work(&mut shared.0.lock().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| run_ddc(fake, &caps, &shared, move |e| tx.send(e).unwrap()));
+            let events: Vec<Event> = (0..n).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+            shared.0.lock().unwrap().quit = true;
+            shared.1.notify_one();
+            events
+        })
+    }
+
+    #[test]
+    fn ddc_refresh_reads_values_ranges_and_lists() {
+        let fake = ddc::FakeDisplay::new();
+        let events = ddc_events(&fake, |s| s.push(Job::RefreshFull), 1);
+        let Event::Snapshot(snap) = &events[0] else { panic!("{events:?}") };
+        assert!(snap.values.contains(&(Setting::Backlight, 70)));
+        assert!(snap.ranges.contains(&(Setting::Sharpness, (0, 10))));
+        assert!(!snap.values.iter().any(|(s, _)| *s == Setting::Shadow));
+        assert_eq!(snap.input.as_deref(), Some("DP1"));
+        assert_eq!(snap.color_tone.as_deref(), Some("6500K"));
+        assert_eq!(snap.picture_mode.as_deref(), Some("Standard"));
+        assert_eq!(snap.power.as_deref(), Some("powerOn"));
+        assert_eq!(snap.mute, Some(false));
+    }
+
+    #[test]
+    fn ddc_steps_choices_and_power() {
+        let fake = ddc::FakeDisplay::new();
+        let events = ddc_events(
+            &fake,
+            |s| {
+                s.pending.push(Setting::Backlight, Target::Rel(5));
+                s.push(Job::SetChoice(Choice::Input, "HDMI1".into()));
+                s.push(Job::Mute(true));
+                s.push(Job::PowerOff);
+                s.push(Job::Reboot);
+            },
+            5,
+        );
+        assert!(matches!(events[0], Event::Value(Setting::Backlight, 75)), "{events:?}");
+        assert!(matches!(&events[1], Event::Choice(Choice::Input, v) if v == "HDMI1"));
+        assert!(matches!(events[2], Event::Mute(true)));
+        assert!(matches!(&events[3], Event::PowerDone(p) if p == "powerOff"));
+        assert!(matches!(&events[4], Event::Error { what, .. } if what == "reboot"));
+        let writes = fake.writes.lock().unwrap().clone();
+        assert_eq!(writes, [(0x10, 75), (0x60, 0x11), (0x8D, 0x01), (0xD6, 0x04)]);
+    }
+
+    #[test]
+    fn ddc_offline_is_reported_as_offline() {
+        let fake = ddc::FakeDisplay::new();
+        fake.offline.store(true, std::sync::atomic::Ordering::Relaxed);
+        let events = ddc_events(&fake, |s| s.push(Job::RefreshQuick), 1);
+        assert!(matches!(events[0], Event::Error { offline: true, .. }), "{events:?}");
     }
 
     #[test]

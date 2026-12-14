@@ -1,5 +1,5 @@
-//! Results from background threads (the monitor workers, rediscovery, update
-//! checks and downloads), delivered to the app on the UI thread by a GPUI task,
+//! Results from background threads (the monitor workers, rediscovery, the look
+//! for DDC/CI displays, update checks and downloads), delivered to the app on the UI thread by a GPUI task,
 //! between GPUI updates.
 
 use std::sync::OnceLock;
@@ -9,12 +9,13 @@ use futures::StreamExt;
 use gpui::AsyncApp;
 use tizen_core::discovery::Found;
 
-use crate::app::app;
+use crate::app::{app, DdcDisplay};
 use crate::{updater, worker};
 
 pub enum Msg {
     Worker(worker::Message),
     Discovered(Vec<Found>),
+    Displays(Vec<DdcDisplay>),
     Update(updater::Event),
 }
 
@@ -37,6 +38,7 @@ pub fn start(cx: &mut gpui::App) {
             match m {
                 Msg::Worker(msg) => app.on_worker(msg),
                 Msg::Discovered(found) => app.on_discovered(found),
+                Msg::Displays(found) => app.on_displays(found),
                 Msg::Update(ev) => app.updater.on_event(app, ev),
             }
         }
