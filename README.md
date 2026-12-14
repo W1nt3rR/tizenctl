@@ -133,7 +133,9 @@ page.
 
 > [!NOTE]
 > The programs aren't code-signed, so Windows SmartScreen may warn you the first time. Choose
-> **More info › Run anyway**.
+> **More info › Run anyway**. To check that a file was built by this repository's release
+> workflow, use the [GitHub CLI](https://cli.github.com/):
+> `gh attestation verify <file> --repo W1nt3rR/tizenctl`.
 
 ## Tray app
 
@@ -470,8 +472,9 @@ pull request, and attaches the binaries to the run.
    ```
 
 The workflow checks that the tag matches the version in `Cargo.toml`. It then builds the
-installer, the portable exes and zip, and the checksums, and publishes them as a GitHub
-release.
+installer, the portable exes and zip, and the checksums. A separate job, the only one that
+can write to the repository, checks the files against the checksums, records signed build
+provenance for each, and publishes them as a GitHub release.
 
 For a **beta**, use a pre-release version such as `1.3.0-beta.1` (or `alpha.N`, `rc.N`) and
 tag `v1.3.0-beta.1`. The workflow publishes it as a GitHub pre-release, which only copies on

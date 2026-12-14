@@ -221,7 +221,11 @@ x86-64 Linux only). The spec is [Spec.lean](crates/levels/verify/Spec.lean), the
 - The version lives only in `[workspace.package]` in [Cargo.toml](Cargo.toml).
 - Bump it, commit, then push a `vX.Y.Z` tag.
 - `build.yml` refuses a tag that doesn't match the version. It builds the installer, the
-  portable exes, a zip and checksums, and publishes the GitHub release.
+  portable exes, a zip and checksums. Its `release` job checks them, attests their build
+  provenance and publishes the GitHub release.
+- **Workflows:** jobs get a read-only token; only the `release` job, which runs no build
+  code, can write. Pin actions to a commit SHA with the tag in a comment (Dependabot keeps
+  them current), and check out with `persist-credentials: false`.
 - The release is what installed copies update to, so keep the asset names (see Updates
   under Code rules). The updater reads releases anonymously, so the repo must be public.
 - **Betas:** version `X.Y.Z-beta.N` (or `alpha.N`, `rc.N`), tag `vX.Y.Z-beta.N`. The workflow

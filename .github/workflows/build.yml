@@ -2,7 +2,9 @@ name: Build
 
 # Every push and pull request: test and build (binaries attached to the run).
 # Pushing a tag like v0.1.0: also publish a GitHub release with the installer,
-# the portable exes and a portable zip.
+# the portable exes, a portable zip and checksums, with build provenance.
+#
+# Actions are pinned to commits (the tag is in the comment); Dependabot bumps them.
 
 on:
   push:
@@ -11,8 +13,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default. Only the release job, which runs no build code, may write.
 permissions:
-  contents: write
+  contents: read
+
+# A newer push to the same branch or pull request replaces a run in progress.
+# Tag runs always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,16 +29,26 @@ env:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Build scripts of dependencies run in this job: leave no token in .git.
+          persist-credentials: false
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
           rustup default stable
           rustc --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main saves the cache, so pull requests and tags don't evict it.
+          # They restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Version
         id: version
@@ -71,8 +90,10 @@ jobs:
 
       - name: Package
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $v = "${{ steps.version.outputs.version }}"
+          $v = $env:VERSION
           New-Item -ItemType Directory -Force dist | Out-Null
 
           # Installer
@@ -99,18 +120,60 @@ jobs:
           $sums | Set-Content dist\SHA256SUMS.txt
           Get-ChildItem dist | Format-Table Name, Length
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tizenctl-${{ steps.version.outputs.version }}
           path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the provenance
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tizenctl-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Check checksums
+        # The check an installed copy makes before updating: every file listed,
+        # every hash right.
+        shell: pwsh
+        run: |
+          $sums = @(Get-Content dist/SHA256SUMS.txt)
+          $files = @(Get-ChildItem dist -File | Where-Object Name -ne 'SHA256SUMS.txt')
+          if ($sums.Count -ne $files.Count) {
+            Write-Error "SHA256SUMS.txt lists $($sums.Count) files but there are $($files.Count)"
+            exit 1
+          }
+          foreach ($line in $sums) {
+            $hash, $name = $line -split '  ', 2
+            if ((Get-FileHash (Join-Path dist $name) -Algorithm SHA256).Hash.ToLower() -ne $hash) {
+              Write-Error "$name does not match SHA256SUMS.txt"
+              exit 1
+            }
+          }
+          "All $($files.Count) files match"
+
+      # Signed build provenance: ties each file to this workflow run and commit.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - name: Publish release
-        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $v = "${{ steps.version.outputs.version }}"
+          $v = $env:VERSION
           @"
           ## Downloads
 
@@ -124,7 +187,7 @@ jobs:
 
           First run: turn on **IP Remote** on the monitor (Settings > All Settings > Connection > Network > Expert Settings), then run ``tizenctl setup`` or click the tray icon's prompt. Keep ``tizenctl.exe`` next to ``tizenctl-tray.exe`` so the tray app can run setup and pairing.
 
-          The binaries are not code-signed, so Windows SmartScreen may warn on first launch.
+          The binaries are not code-signed, so Windows SmartScreen may warn on first launch. To check that a file was built here from this tag: ``gh attestation verify <file> --repo $env:GITHUB_REPOSITORY``.
           "@ | Set-Content notes.md
           # A tag like v0.3.0-beta.1 is a pre-release: only copies on the beta
           # channel update to it (crates/core/src/update.rs).
