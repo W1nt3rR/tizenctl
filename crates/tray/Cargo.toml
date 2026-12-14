@@ -14,18 +14,16 @@ path = "src/main.rs"
 tizen-core.workspace = true
 chrono.workspace = true
 material-colors.workspace = true
-windows-numerics.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+futures.workspace = true
+raw-window-handle.workspace = true
 
 [dependencies.windows]
 workspace = true
 features = [
-    "Foundation_Numerics",
     "Win32_Foundation",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",

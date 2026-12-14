@@ -6,8 +6,7 @@ use tizen_core::{autostart, update, Channel, Choice, FollowPower, Setting};
 
 use crate::app::{Action, App, MonState};
 use crate::flyout::{Flyout, Hit, Page, Section};
-use crate::gfx::glyph;
-use crate::ui::{Below, Button, Kind, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
+use crate::ui::{glyph, Below, Button, Kind, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PICTURE: [Setting; 5] = [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint];
@@ -32,7 +31,7 @@ pub fn header(f: &Flyout, app: &App, ui: &mut Ui, page: Page, scrolled: bool) {
 }
 
 pub fn content(app: &App, ui: &mut Ui, page: Page) {
-    ui.y += 4.0;
+    ui.space(4.0);
     update_notice(app, ui);
     match page {
         Page::Main => main_page(app, ui),
@@ -44,7 +43,7 @@ pub fn content(app: &App, ui: &mut Ui, page: Page) {
         Page::Settings => settings_page(app, ui),
         Page::About => about_page(app, ui),
     }
-    ui.y += 4.0;
+    ui.space(4.0);
 }
 
 /// The update card ("Update and restart", progress, the outcome of a check).
@@ -95,7 +94,8 @@ fn brightness_row(i: usize, m: &MonState) -> Row<'static> {
         value,
         range: Setting::Backlight.range(),
         enabled: m.usable() && value.is_some(),
-        hit: Hit::Slider { mon: i, setting: Setting::Backlight },
+        mon: i,
+        setting: Setting::Backlight,
         size: Size::M,
         icon: Some(glyph::SUN),
     };
@@ -177,7 +177,8 @@ fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
         value: v,
         range: s.range(),
         enabled: m.usable() && v.is_some(),
-        hit: Hit::Slider { mon: i, setting: s },
+        mon: i,
+        setting: s,
         size: Size::Xs,
         icon: None,
     };

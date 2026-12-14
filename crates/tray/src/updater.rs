@@ -10,11 +10,11 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, SystemTime};
 
 use tizen_core::update::{self, Prepared, Release, Version};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
-use crate::app::{App, BalloonAction, WM_APP_UPDATE};
-use crate::gfx::glyph;
+use crate::app::{App, BalloonAction};
+use crate::bus;
+use crate::ui::glyph;
 
 /// The update timer first fires this long after start, then every `TICK_MS`.
 pub const FIRST_TICK_MS: u32 = 60_000;
@@ -31,7 +31,7 @@ enum Phase {
     Installing,
 }
 
-/// Results from the background thread, posted as `WM_APP_UPDATE`.
+/// Results from the background thread, sent to the app through [`bus`].
 pub enum Event {
     Checked { result: Result<Release, String>, manual: bool },
     Progress(u8),
@@ -111,10 +111,9 @@ impl Updater {
             *self.note.borrow_mut() = None;
         }
         let channel = app.cfg.borrow().general.update_channel;
-        let hwnd = app.hwnd.0 as isize;
         std::thread::spawn(move || {
             let result = update::latest(channel).map_err(|e| e.to_string());
-            post(hwnd, Event::Checked { result, manual });
+            post(Event::Checked { result, manual });
         });
     }
 
@@ -138,32 +137,31 @@ impl Updater {
         self.failed.set(false);
         self.phase.set(Phase::Downloading(0));
         app.flyout.refit();
-        let hwnd = app.hwnd.0 as isize;
         std::thread::spawn(move || {
             let mut shown = 0u8;
             let mut progress = |done: u64, total: u64| {
                 let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0).min(100) as u8;
                 if pct != shown {
                     shown = pct;
-                    post(hwnd, Event::Progress(pct));
+                    post(Event::Progress(pct));
                 }
             };
             let prepared = update::install_kind().and_then(|kind| update::prepare(&release, &kind, &mut progress));
             match prepared {
-                Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                Err(e) => post(Event::Failed(e.to_string())),
                 Ok(Prepared::Installer { setup, all_users }) => match update::run_installer(&setup, all_users) {
-                    Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                    Err(e) => post(Event::Failed(e.to_string())),
                     Ok(mut setup) => {
-                        post(hwnd, Event::Installing);
+                        post(Event::Installing);
                         // A successful install closes this app before the setup
                         // program exits, so this only arrives when it didn't.
                         let code = setup.wait().ok().and_then(|s| s.code());
-                        post(hwnd, Event::InstallerExited(code));
+                        post(Event::InstallerExited(code));
                     }
                 },
                 Ok(Prepared::Portable { files, .. }) => match update::swap(&files) {
-                    Ok(()) => post(hwnd, Event::Replaced),
-                    Err(e) => post(hwnd, Event::Failed(e.to_string())),
+                    Ok(()) => post(Event::Replaced),
+                    Err(e) => post(Event::Failed(e.to_string())),
                 },
             }
         });
@@ -342,9 +340,6 @@ impl Updater {
     }
 }
 
-fn post(hwnd: isize, ev: Event) {
-    let ptr = Box::into_raw(Box::new(ev));
-    if unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_UPDATE, WPARAM(0), LPARAM(ptr as isize)) }.is_err() {
-        drop(unsafe { Box::from_raw(ptr) });
-    }
+fn post(ev: Event) {
+    bus::post(bus::Msg::Update(ev));
 }

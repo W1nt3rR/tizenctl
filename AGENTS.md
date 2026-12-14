@@ -31,6 +31,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
   sets 120-column lines with `use_small_heuristics = "Max"`. CI runs
   `cargo fmt --all -- --check`.
+- **Rust 1.100 or newer:** GPUI follows the latest stable Rust (`rust-version` in
+  [Cargo.toml](Cargo.toml)).
 - **Windows only:** everything targets Windows (MSVC). If you use a new Win32 API, add its
   `windows` crate feature in [crates/core/Cargo.toml](crates/core/Cargo.toml) or
   [crates/tray/Cargo.toml](crates/tray/Cargo.toml).
@@ -42,7 +44,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 | [crates/levels](crates/levels/src/lib.rs) | `add`/`clamp`/`step` arithmetic for setting values. No dependencies, formally verified (see below). |
 | [crates/core](crates/core/src/lib.rs) | Library `tizen_core`, used by both executables. |
 | [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input… |
-| [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: pure Win32 + Direct2D, no GUI framework. |
+| [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: a Win32 app (tray icon, hotkeys, power events) whose panel and indicator are [GPUI](https://gpui.rs) windows. |
 | [installer/tizenctl.iss](installer/tizenctl.iss) | Inno Setup installer script. |
 | [.github/workflows/build.yml](.github/workflows/build.yml) | Windows test/build, and the release on `v*` tags. |
 | [.github/workflows/verify.yml](.github/workflows/verify.yml) | Anneal proof check (Linux) when `crates/levels` changes. |
@@ -79,18 +81,22 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
   text.
 - `worker.rs`: one thread per monitor.
-- `flyout.rs`: the panel window: pages and navigation, scrolling under a pinned top bar,
-  hover, press, keyboard focus and hit-testing.
+- `bus.rs`: results from background threads (workers, rediscovery, updates), delivered
+  to the app on the UI thread.
+- `flyout.rs`: the panel window (GPUI): the `Cmd` channel between the app and GPUI,
+  the GPU on demand (connected while a window shows, let go 30 s after), pages and
+  navigation, sizing the window to its page (drawn off-screen first, then moved next
+  to the tray icon), scrolling under a pinned top bar, and keys.
 - `pages.rs`: the pages. Main has a slider per monitor; a monitor's row opens its page
   (Picture, Mode and input, Power); there are also Settings and About.
-- `ui.rs`: Material 3 widgets (top bar, tabs, grouped list `Row`s with switches, sliders,
-  segmented buttons, chips and buttons, `Notice` cards). A `Ui` lays out and draws a
-  page in one pass and records each control's rectangle for hit-testing.
-- `osd.rs`: the hotkey indicator.
+- `ui.rs`: Material 3 widgets as GPUI elements (top bar, tabs, grouped list `Row`s with
+  switches, sliders, segmented buttons, chips and buttons, `Notice` cards), the type
+  scale and the icon glyphs. A `Ui` collects a page's elements; GPUI lays them out and
+  handles hover, press and keyboard focus.
+- `osd.rs`: the hotkey indicator (a GPUI window that never takes focus).
 - `theme.rs`: Material 3 colour roles generated from the Windows accent colour
   (`material-colors`, tonal spot scheme), and dark mode for the right-click menu.
-- `gfx.rs`, `icon.rs`: drawing (the Material type scale, shapes, text layout) and the
-  tray icon.
+- `icon.rs`: the tray icon, drawn in code.
 - `hotkeys.rs`, `log.rs`: hotkey parsing and the log (`%APPDATA%\tizenctl\tray.log`).
 
 ## Hard rules
@@ -167,8 +173,16 @@ Code rules:
     restart"). New features go in the panel: add an `Action` in `app.rs` and a `Row` (or
     other widget) in `pages.rs`.
   - Follow Material 3. Take colours from `Theme` roles, never hard-coded values, and use
-    the `Fonts` type scale. Build new controls in `ui.rs` with state layers and a focus
+    the `ui::Type` scale. Build new controls in `ui.rs` with state layers and a focus
     ring.
+  - The app and GPUI never call into each other directly. GPUI event handlers hand
+    work to the app with `flyout::later`; the app reaches the windows through the
+    `Flyout`/`Osd` methods, which send a `flyout::Cmd`. Win32 calls on GPUI windows
+    (show, hide, move) run in the command task, never inside a GPUI update.
+  - Background threads report to the app with `bus::post`, never through window
+    messages.
+  - GPUI runs headless while nothing is shown. Open GPUI windows only after
+    `flyout::ensure_gpu`, and only from the command task.
   - Check changes in both light and dark mode (see "Looking at the panel" above).
 - **Tray power events:**
   - `PBT_APMRESUMEAUTOMATIC` fires on every resume: refresh only.

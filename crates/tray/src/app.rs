@@ -24,21 +24,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::flyout::{Flyout, Page};
-use crate::gfx::Gfx;
 use crate::osd::Osd;
 use crate::theme::Theme;
 use crate::updater::{self, Updater};
 use crate::worker::{Event, Job, Message, Worker};
-use crate::{hotkeys, icon, log};
+use crate::{bus, hotkeys, icon, log};
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
-pub const WM_APP_WORKER: u32 = WM_APP + 2;
 pub const WM_APP_SHOW: u32 = WM_APP + 3;
-pub const WM_APP_DISCOVERED: u32 = WM_APP + 4;
 /// From `tizenctl update` after it replaced this exe (WM_APP + 5).
 pub const WM_APP_RESTART: u32 = update::WM_TRAY_RESTART;
-pub const WM_APP_UPDATE: u32 = WM_APP + 6;
-const _: () = assert!(WM_APP_RESTART > WM_APP_DISCOVERED && WM_APP_RESTART < WM_APP_UPDATE);
+const _: () = assert!(WM_APP_RESTART != WM_APP_TRAY && WM_APP_RESTART != WM_APP_SHOW);
 /// The installer and `tizenctl update` find the tray app by this class
 /// (`update::TRAY_WINDOW_CLASS`).
 pub const MAIN_CLASS: PCWSTR = w!("TizenCtlTrayMain");
@@ -146,7 +142,6 @@ pub enum BalloonAction {
 
 pub struct App {
     pub hwnd: HWND,
-    pub gfx: Gfx,
     pub cfg: RefCell<Config>,
     cfg_stamp: Cell<Option<SystemTime>>,
     cfg_error_stamp: Cell<Option<SystemTime>>,
@@ -197,11 +192,9 @@ fn config_mtime() -> Option<SystemTime> {
 
 impl App {
     pub fn init(hwnd: HWND, cfg: Config, cfg_error: Option<String>) -> &'static App {
-        let gfx = Gfx::new().expect("Direct2D is unavailable");
         let theme = Theme::current();
         let app: &'static App = Box::leak(Box::new(App {
             hwnd,
-            gfx,
             cfg: RefCell::new(cfg),
             cfg_stamp: Cell::new(config_mtime()),
             cfg_error_stamp: Cell::new(None),
@@ -225,8 +218,6 @@ impl App {
         }));
         APP.with(|a| a.set(Some(app)));
 
-        app.flyout.create();
-        app.osd.create();
         app.update_icon();
         app.add_tray_icon();
         app.apply_config();
@@ -280,7 +271,7 @@ impl App {
         if !demo() {
             let mut workers = self.workers.borrow_mut();
             for (i, m) in cfg.monitors.iter().enumerate() {
-                let w = Worker::spawn(m.clone(), i, gen, self.hwnd);
+                let w = Worker::spawn(m.clone(), i, gen);
                 w.job(Job::RefreshFull);
                 workers.push(w);
             }
@@ -608,7 +599,7 @@ impl App {
 
     // ---------- worker results ----------
 
-    fn on_worker(&self, msg: Message) {
+    pub fn on_worker(&self, msg: Message) {
         if msg.generation != self.generation.get() {
             return;
         }
@@ -888,20 +879,15 @@ impl App {
         }
         self.discovering.set(true);
         self.last_discovery.set(Some(Instant::now()));
-        let hwnd_raw = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
+        std::thread::spawn(|| {
             // Never sweep the subnet from the background: this also runs on networks
             // that aren't the user's, and can't find a monitor that is simply off.
-            let found = Box::new(discovery::discover(Duration::from_millis(2500), Sweep::Never));
-            let ptr = Box::into_raw(found);
-            let hwnd = HWND(hwnd_raw as *mut _);
-            if unsafe { PostMessageW(Some(hwnd), WM_APP_DISCOVERED, WPARAM(0), LPARAM(ptr as isize)) }.is_err() {
-                drop(unsafe { Box::from_raw(ptr) });
-            }
+            let found = discovery::discover(Duration::from_millis(2500), Sweep::Never);
+            bus::post(bus::Msg::Discovered(found));
         });
     }
 
-    fn on_discovered(&self, found: Vec<Found>) {
+    pub fn on_discovered(&self, found: Vec<Found>) {
         self.discovering.set(false);
         let moved = self.cfg.borrow().clone().update_hosts(&found);
         if moved.is_empty() {
@@ -1239,6 +1225,8 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let event = lo_word(lp.0);
             match event {
                 NIN_SELECT | NIN_KEYSELECT => app.flyout.toggle(),
+                // Over the icon: a click may follow.
+                WM_MOUSEMOVE => app.flyout.prewarm(),
                 WM_CONTEXTMENU => {
                     let x = (wp.0 & 0xFFFF) as i16 as i32;
                     let y = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1249,23 +1237,8 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
-        WM_APP_WORKER => {
-            let msg = unsafe { Box::from_raw(lp.0 as *mut Message) };
-            app.on_worker(*msg);
-            LRESULT(0)
-        }
-        WM_APP_DISCOVERED => {
-            let found = unsafe { Box::from_raw(lp.0 as *mut Vec<Found>) };
-            app.on_discovered(*found);
-            LRESULT(0)
-        }
         WM_APP_SHOW => {
             app.flyout.show();
-            LRESULT(0)
-        }
-        WM_APP_UPDATE => {
-            let ev = unsafe { Box::from_raw(lp.0 as *mut updater::Event) };
-            app.updater.on_event(app, *ev);
             LRESULT(0)
         }
         WM_APP_RESTART => {

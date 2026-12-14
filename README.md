@@ -396,8 +396,8 @@ The tray app's log is `%APPDATA%\tizenctl\tray.log` (Settings › Open the log).
 
 ## Building from source
 
-You need Rust with the MSVC toolchain (`rustup default stable-x86_64-pc-windows-msvc`) and
-the Visual Studio Build Tools.
+You need Rust 1.100 or newer with the MSVC toolchain
+(`rustup default stable-x86_64-pc-windows-msvc`) and the Visual Studio Build Tools.
 
 ```text
 cargo build --release
@@ -411,7 +411,7 @@ The programs end up in `target\release\`.
 | `crates/levels` | The step and clamp arithmetic for setting values, formally verified (below). |
 | `crates/core` | The library: protocol, config, discovery, schedule and updates. |
 | `crates/cli` | The command-line tool. |
-| `crates/tray` | The tray app: plain Win32 and Direct2D, no GUI framework. |
+| `crates/tray` | The tray app: Win32 for the tray icon, hotkeys and power events; [GPUI](https://gpui.rs) for the panel. |
 | `installer/tizenctl.iss` | The Inno Setup installer script. |
 
 ### Formal verification

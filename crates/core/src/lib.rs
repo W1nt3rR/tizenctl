@@ -14,7 +14,7 @@ pub mod lock;
 pub mod pending;
 pub mod power;
 pub mod probe;
-mod registry;
+pub mod registry;
 pub mod rpc;
 pub mod schedule;
 pub mod secret;

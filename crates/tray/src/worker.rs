@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 use tizen_core::pending::Pending;
 use tizen_core::power::{self, WakeOutcome};
 use tizen_core::{Choice, Device, Error, Monitor, Setting, Target};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::app::WM_APP_WORKER;
+use crate::bus;
 
 #[derive(Debug, Clone)]
 pub enum Job {
@@ -51,7 +49,7 @@ pub enum Event {
     Error { what: String, err: String, offline: bool, unauthorized: bool, refused: bool },
 }
 
-/// Boxed into the LPARAM of WM_APP_WORKER.
+/// A worker's result, for the app (through [`bus`]).
 pub struct Message {
     pub generation: u32,
     pub index: usize,
@@ -102,13 +100,12 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn spawn(monitor: Monitor, index: usize, generation: u32, hwnd: HWND) -> Worker {
+    pub fn spawn(monitor: Monitor, index: usize, generation: u32) -> Worker {
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let s2 = Arc::clone(&shared);
-        let hwnd_raw = hwnd.0 as isize;
         let thread = std::thread::Builder::new()
             .name(format!("monitor-{}", monitor.name))
-            .spawn(move || run(monitor, index, generation, hwnd_raw, s2))
+            .spawn(move || run(monitor, index, generation, s2))
             .expect("spawn worker");
         Worker { shared, thread: Some(thread) }
     }
@@ -150,15 +147,8 @@ type Known = HashMap<Setting, (i64, Instant)>;
 /// How long a value read from the monitor is trusted as the base for relative steps.
 const FRESH: Duration = Duration::from_secs(5);
 
-fn run(monitor: Monitor, index: usize, generation: u32, hwnd_raw: isize, shared: Arc<(Mutex<Shared>, Condvar)>) {
-    let post = |event: Event| {
-        let msg = Box::new(Message { generation, index, event });
-        let ptr = Box::into_raw(msg);
-        let hwnd = HWND(hwnd_raw as *mut _);
-        if unsafe { PostMessageW(Some(hwnd), WM_APP_WORKER, WPARAM(0), LPARAM(ptr as isize)) }.is_err() {
-            drop(unsafe { Box::from_raw(ptr) });
-        }
-    };
+fn run(monitor: Monitor, index: usize, generation: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
+    let post = |event: Event| bus::post(bus::Msg::Worker(Message { generation, index, event }));
     let dev = match monitor.device() {
         Ok(d) => d,
         Err(e) => {

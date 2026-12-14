@@ -4,8 +4,8 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod bus;
 mod flyout;
-mod gfx;
 mod hotkeys;
 mod icon;
 #[macro_use]
@@ -59,39 +59,43 @@ fn main() {
             Err(e) => (Config::default(), Some(e.to_string())),
         };
 
-        let hinst = GetModuleHandleW(None).expect("module handle");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(app::main_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: app::MAIN_CLASS,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        // A real (never shown) top-level window, so it receives TaskbarCreated and power broadcasts.
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            app::MAIN_CLASS,
-            w!("tizenctl"),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .expect("create main window");
-
-        app::App::init(hwnd, cfg, cfg_error);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        // GPUI runs the message loop: it dispatches every window's messages, the
+        // hidden main window's (tray, hotkeys, power) included. WM_QUIT ends it.
+        // It starts headless (no GPU): the panel connects it when it opens. The app
+        // outlives its windows, which close while it idles; Exit quits it.
+        let gpui = gpui_platform::application()
+            .with_windowing(gpui::WindowingRequest::Headless)
+            .with_quit_mode(gpui::QuitMode::Explicit);
+        gpui.run(move |cx| {
+            flyout::start(cx);
+            bus::start(cx);
+            let hinst = GetModuleHandleW(None).expect("module handle");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(app::main_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: app::MAIN_CLASS,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            // A real (never shown) top-level window, so it receives TaskbarCreated and power broadcasts.
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                app::MAIN_CLASS,
+                w!("tizenctl"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .expect("create main window");
+            app::App::init(hwnd, cfg, cfg_error);
+        });
         log!("exiting");
     }
 }

@@ -1,214 +1,232 @@
 //! Brief, non-activating brightness indicator shown after a hotkey.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::time::Duration;
 
+use gpui::prelude::*;
+use gpui::{
+    div, point, px, AsyncApp, Bounds, Context, Pixels, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions,
+};
 use tizen_core::Setting;
-use windows::core::w;
-use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{app, cursor_pos};
-use crate::gfx::{glyph, Align, Painter, Rect};
-use crate::theme::Theme;
+use crate::flyout::{ensure_gpu, frame, hwnd_of, monitor_at, release_later, send, set_client_rect};
+use crate::ui::{glyph, hsla, icon, progress, text, Type};
 
 const W: f32 = 320.0;
 const ROW: f32 = 40.0;
-const HIDE_TIMER: usize = 10;
-const HIDE_AFTER_MS: u32 = 1600;
+/// How long the indicator stays after the last hotkey press.
+const HIDE_AFTER: Duration = Duration::from_millis(1600);
+const OFFSCREEN_Y: i32 = -32000;
+
+pub enum Cmd {
+    Show,
+    Hide,
+    Refresh,
+    /// Drawn off-screen: move it into view.
+    Reveal,
+}
 
 #[derive(Default)]
 pub struct Osd {
-    hwnd: Cell<HWND>,
-    rt: RefCell<Option<ID2D1HwndRenderTarget>>,
-    dpi: Cell<f32>,
+    window: Cell<Option<WindowHandle<OsdView>>>,
+    hwnd: Cell<Option<HWND>>,
     visible: Cell<bool>,
+    /// On screen (not just drawn off-screen).
+    shown: Cell<bool>,
+    reveal: Cell<bool>,
+    /// Counts shows, so a countdown from an earlier press doesn't hide it.
+    shows: Cell<u64>,
 }
 
 impl Osd {
-    pub fn create(&self) {
-        unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(osd_wndproc),
-                hInstance: hinst.into(),
-                lpszClassName: w!("TizenCtlOsd"),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-                w!("TizenCtlOsd"),
-                w!("Brightness"),
-                WS_POPUP,
-                0,
-                0,
-                300,
-                80,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-            .expect("create indicator window");
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const windows::Win32::Graphics::Dwm::DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                4,
-            );
-            self.hwnd.set(hwnd);
-        }
-        self.dpi.set(96.0);
-    }
-
     fn height(n: usize) -> f32 {
         12.0 + ROW * n.max(1) as f32 + 12.0
     }
 
     pub fn show(&self) {
         let Some(app) = app() else { return };
-        let n = app.mons.borrow().len();
-        if n == 0 {
+        if app.mons.borrow().is_empty() {
             return;
         }
-        let hwnd = self.hwnd.get();
-        unsafe {
-            let hmon = MonitorFromPoint(cursor_pos(), MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(hmon, &mut mi);
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.dpi.set(dx as f32);
-            let s = dx as f32 / 96.0;
-            let (w, h) = ((W * s) as i32, (Self::height(n) * s) as i32);
-            let work = mi.rcWork;
-            let x = (work.left + work.right - w) / 2;
-            let y = work.bottom - h - (64.0 * s) as i32;
-            let border = Theme::colorref(app.theme.get().outline_variant);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if let Some(rt) = self.rt.borrow().as_ref() {
-                let _ = rt.Resize(&D2D_SIZE_U { width: w as u32, height: h as u32 });
-            }
-            self.visible.set(true);
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            SetTimer(Some(hwnd), HIDE_TIMER, HIDE_AFTER_MS, None);
-        }
+        self.visible.set(true);
+        // Each press restarts the countdown: only the latest one hides it.
+        self.shows.set(self.shows.get() + 1);
+        send(crate::flyout::Cmd::Osd(Cmd::Show));
     }
 
     pub fn hide(&self) {
         if self.visible.replace(false) {
-            unsafe {
-                let _ = ShowWindow(self.hwnd.get(), SW_HIDE);
-            }
+            send(crate::flyout::Cmd::Osd(Cmd::Hide));
         }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
+    /// Closes the window (the GPU is about to go).
+    pub fn close_window(&self, cx: &mut AsyncApp) {
+        if let Some(h) = self.window.take() {
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+        }
+        self.hwnd.set(None);
+        self.shown.set(false);
+        self.reveal.set(false);
     }
 
     pub fn refresh(&self) {
         if self.visible.get() {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+            send(crate::flyout::Cmd::Osd(Cmd::Refresh));
+        }
+    }
+
+    /// Where the indicator goes: centred near the bottom of the screen under the pointer.
+    fn rect(&self) -> (i32, i32, i32, i32, i32) {
+        let n = app().map(|a| a.mons.borrow().len()).unwrap_or(1);
+        let (work, s, left) = monitor_at(cursor_pos());
+        let (w, h) = ((W * s) as i32, (Self::height(n) * s) as i32);
+        let x = (work.left + work.right - w) / 2;
+        let y = work.bottom - h - (64.0 * s) as i32;
+        (x, y, w, h, left)
+    }
+
+    pub async fn run(&self, cmd: Cmd, cx: &mut AsyncApp) {
+        match cmd {
+            Cmd::Show => {
+                if !self.visible.get() {
+                    return;
+                }
+                let shows = self.shows.get();
+                let timer = cx.background_executor().timer(HIDE_AFTER);
+                cx.spawn(async move |_: &mut AsyncApp| {
+                    timer.await;
+                    if let Some(app) = app() {
+                        if app.osd.shows.get() == shows {
+                            app.osd.hide();
+                        }
+                    }
+                })
+                .detach();
+                let Some(handle) = self.window(cx).await else { return };
+                let Some(hwnd) = self.hwnd.get() else { return };
+                let (x, y, w, h, left) = self.rect();
+                if self.shown.get() {
+                    set_client_rect(hwnd, x, y, Some((w, h)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                } else {
+                    // Drawn off-screen first, so the old values never flash.
+                    self.reveal.set(true);
+                    set_client_rect(hwnd, left, OFFSCREEN_Y, Some((w, h)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            }
+            Cmd::Reveal => {
+                if let (true, Some(hwnd), Some(app)) = (self.visible.get(), self.hwnd.get(), app()) {
+                    let (x, y, w, h, _) = self.rect();
+                    frame(hwnd, &app.theme.get());
+                    self.shown.set(true);
+                    set_client_rect(hwnd, x, y, Some((w, h)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            }
+            Cmd::Hide => {
+                if let (false, Some(hwnd)) = (self.visible.get(), self.hwnd.get()) {
+                    self.shown.set(false);
+                    self.reveal.set(false);
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    release_later(cx);
+                }
+            }
+            Cmd::Refresh => {
+                if let Some(h) = self.window.get() {
+                    let _ = h.update(cx, |_, window, _| window.refresh());
+                }
             }
         }
     }
 
-    fn paint(&self) {
-        let Some(app) = app() else { return };
-        let hwnd = self.hwnd.get();
-        if self.rt.borrow().is_none() {
-            let mut rc = RECT::default();
-            unsafe {
-                let _ = GetClientRect(hwnd, &mut rc);
-            }
-            match app.gfx.create_target(hwnd, rc.right as u32, rc.bottom as u32, self.dpi.get()) {
-                Ok(rt) => *self.rt.borrow_mut() = Some(rt),
-                Err(_) => return,
-            }
+    async fn window(&self, cx: &mut AsyncApp) -> Option<WindowHandle<OsdView>> {
+        if !ensure_gpu(cx).await {
+            return None;
         }
-        let rt = self.rt.borrow().clone().unwrap();
-        let t = app.theme.get();
-        let g = &app.gfx;
-        let result = unsafe {
-            rt.SetDpi(self.dpi.get(), self.dpi.get());
-            rt.BeginDraw();
-            rt.Clear(Some(&t.card));
-            if let Ok(p) = Painter::new(&rt, g) {
-                let mons = app.mons.borrow();
-                let mut y = 12.0;
-                for m in mons.iter() {
-                    let v = m.values.get(&Setting::Backlight).copied().filter(|_| m.usable());
-                    let cy = y + ROW / 2.0;
-                    p.text(
-                        glyph::SUN,
-                        Rect::new(16.0, cy - 12.0, 24.0, 24.0),
-                        &g.f.icon,
-                        t.on_surface_variant,
-                        Align::Center,
-                    );
-                    p.text(&m.name, Rect::new(52.0, y, 76.0, ROW), &g.f.label_large, t.on_surface, Align::Start);
-                    // A linear indicator: the level, a gap, the rest and a stop dot.
-                    let bar = Rect::new(136.0, cy - 4.0, W - 136.0 - 60.0, 8.0);
-                    let done = v.map_or(0.0, |v| bar.w * v as f32 / Setting::Backlight.range().1 as f32);
-                    if done > 0.0 {
-                        p.fill(Rect::new(bar.x, bar.y, done, bar.h), 4.0, t.primary);
-                    }
-                    let rest = if done > 0.0 { done + 4.0 } else { 0.0 };
-                    if rest < bar.w {
-                        p.fill(Rect::new(bar.x + rest, bar.y, bar.w - rest, bar.h), 4.0, t.secondary_container);
-                        p.circle(bar.right() - 4.0, cy, 2.0, t.primary);
-                    }
-                    let label = if m.online == Some(false) || m.standby() {
-                        "off".to_string()
-                    } else {
-                        v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())
-                    };
-                    p.text(&label, Rect::new(W - 56.0, y, 40.0, ROW), &g.f.label_large, t.on_surface, Align::End);
-                    y += ROW;
-                }
-            }
-            rt.EndDraw(None, None)
+        if let Some(h) = self.window.get() {
+            return Some(h);
+        }
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.0), px(OFFSCREEN_Y as f32)),
+                size: gpui::size(px(W), px(Self::height(1))),
+            })),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
         };
-        if let Err(e) = result {
-            if e.code() == D2DERR_RECREATE_TARGET {
-                *self.rt.borrow_mut() = None;
-            }
+        let task = cx.update(|cx| cx.open_window(options, |_, cx| cx.new(|_| OsdView)));
+        let h = task.await.ok()?;
+        let hwnd = h.update(cx, |_, window, _| hwnd_of(window)).ok().flatten()?;
+        // Never takes focus, and clicks go through to what is under it.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 as isize);
         }
+        self.hwnd.set(Some(hwnd));
+        self.window.set(Some(h));
+        Some(h)
     }
 }
 
-pub extern "system" fn osd_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let Some(app) = app() else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
-    match msg {
-        WM_PAINT => {
-            app.osd.paint();
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
-            }
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_TIMER if wp.0 == HIDE_TIMER => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), HIDE_TIMER);
-            }
-            app.osd.hide();
-            LRESULT(0)
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_DPICHANGED => LRESULT(0),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+pub struct OsdView;
+
+impl Render for OsdView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = crate::app::app() else { return div() };
+        let t = app.theme.get();
+        let mons = app.mons.borrow();
+        let rows = mons.iter().map(|m| {
+            let v = m.values.get(&Setting::Backlight).copied().filter(|_| m.usable());
+            let label = if m.online == Some(false) || m.standby() {
+                "off".to_string()
+            } else {
+                v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())
+            };
+            let pct = v.map_or(0, |v| (v * 100 / Setting::Backlight.range().1.max(1)).clamp(0, 100) as u8);
+            div()
+                .h(px(ROW))
+                .px(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(icon(glyph::SUN, 20.0, 24.0, t.on_surface_variant))
+                .child(text(m.name.clone(), Type::LabelLarge, t.on_surface).w(px(76.0)).truncate())
+                .child(div().flex_1().child(progress(pct, t.primary, t.secondary_container).h(px(8.0))))
+                .child(text(label, Type::LabelLarge, t.on_surface).w(px(32.0)).text_right())
+        });
+        div()
+            .size_full()
+            .py(px(12.0))
+            .bg(hsla(t.card))
+            .flex()
+            .flex_col()
+            .on_children_prepainted(|_: Vec<Bounds<Pixels>>, _, _| {
+                if let Some(app) = crate::app::app() {
+                    if app.osd.reveal.replace(false) {
+                        send(crate::flyout::Cmd::Osd(Cmd::Reveal));
+                    }
+                }
+            })
+            .children(rows)
     }
 }

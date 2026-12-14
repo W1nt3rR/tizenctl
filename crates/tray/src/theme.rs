@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 use material_colors::color::Rgb;
 use material_colors::dynamic_color::{DynamicScheme, Variant};
 use windows::core::{w, HSTRING, PCSTR};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
 
@@ -16,7 +15,7 @@ const ACCENT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent
 /// Windows' default blue, when the accent colour can't be read.
 const FALLBACK_SEED: u32 = 0x0078D4;
 
-pub type Color = D2D1_COLOR_F;
+pub type Color = gpui::Rgba;
 
 /// Material 3 colour roles. `bg` and `card` pick surface roles for the panel's
 /// background and for the grouped lists on it.

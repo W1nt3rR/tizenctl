@@ -3,48 +3,55 @@
 //! Power), and there are Settings and About pages. The right-click menu stays
 //! short because everything is here.
 //!
-//! One owner-drawn Direct2D window in Material 3 style: `ui.rs` has the widgets,
-//! `pages.rs` the pages. Each paint lays out and draws in one pass, so
-//! hit-testing always matches what is on screen. The top bar stays put; a page
-//! taller than the screen scrolls under it.
+//! A GPUI window: `ui.rs` has the widgets, `pages.rs` the pages. The top bar
+//! stays put; a page taller than the screen scrolls under it. The window is
+//! sized to its page: it is first drawn off-screen, measured, then moved next
+//! to the tray icon.
+//!
+//! The rest of the app is Win32 (`app.rs`). The two meet through [`Cmd`]s on one
+//! channel, run by a GPUI task between updates: the app never touches a GPUI
+//! window from inside GPUI, and GPUI event handlers never call into the app
+//! directly (they [`later`] it), so neither re-enters the other.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
+use futures::channel::mpsc::{unbounded, UnboundedSender};
+use futures::StreamExt;
+use gpui::prelude::*;
+use gpui::{
+    actions, canvas, div, point, px, AsyncApp, Bounds, Context, DispatchPhase, FocusHandle, GraphicalEnvironment,
+    KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollHandle, Subscription, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowingRequest,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tizen_core::Setting;
-use windows::core::w;
-use windows::Win32::Foundation::D2DERR_RECREATE_TARGET;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ScreenToClient, ValidateRect, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowRect, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, HWND_TOPMOST,
+    SET_WINDOW_POS_FLAGS, SPI_GETWHEELSCROLLLINES, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
-use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::app::{app, cursor_pos, lo_word, Action, App};
-use crate::gfx::{with_alpha, Painter, Rect};
-use crate::pages;
+use crate::app::{app, cursor_pos, Action, App};
 use crate::theme::Theme;
-use crate::ui::{slider_value, Input, Item, Ui, WIDTH};
+use crate::ui::{self, hsla, slider_value, with_alpha, Ui, TABS_H, TOP_BAR_H, WIDTH};
+use crate::{log, osd, pages};
 
 /// The panel never grows taller than this (DIPs); longer pages scroll.
 const MAX_HEIGHT: f32 = 720.0;
-/// Scroll distance of one mouse wheel notch.
-const WHEEL_STEP: f32 = 64.0;
-/// Sent after `TrackMouseEvent` when the pointer leaves (in `Win32_UI_Controls`).
-const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Where the panel is drawn before it is shown: far above the screen.
+const OFFSCREEN_Y: i32 = -32000;
+
+actions!(tizenctl_panel, [FocusNext, FocusPrev]);
 
 /// Which page the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -79,83 +86,224 @@ pub enum Hit {
     Act(Action),
 }
 
-#[derive(Default)]
-struct Layout {
-    items: Vec<Item>,
-    /// Height of the pinned top bar (and tabs).
-    header: f32,
-    /// Height of the whole page, unscrolled.
-    height: f32,
+// ---------- the bridge between the Win32 app and GPUI ----------
+
+pub enum Cmd {
+    Show,
+    Hide,
+    Refresh,
+    /// The page measured this tall (DIPs): size the window to it.
+    Place(f32),
+    /// Drawn at the right size off-screen: move it next to the tray icon.
+    Reveal,
+    Osd(osd::Cmd),
+    /// The panel and indicator have been hidden a while: let the GPU go.
+    Release(u64),
+    /// The pointer is over the tray icon.
+    Prewarm,
+    /// Something for the app, from a GPUI event handler.
+    Call(Box<dyn FnOnce(&'static App)>),
 }
+
+thread_local! {
+    static TX: RefCell<Option<UnboundedSender<Cmd>>> = const { RefCell::new(None) };
+}
+
+pub fn send(c: Cmd) {
+    TX.with(|t| {
+        if let Some(tx) = t.borrow().as_ref() {
+            let _ = tx.unbounded_send(c);
+        }
+    });
+}
+
+/// Runs `f` on the app after the current GPUI event, outside GPUI's update.
+pub fn later(f: impl FnOnce(&'static App) + 'static) {
+    send(Cmd::Call(Box::new(f)));
+}
+
+/// Sets up the panel's fonts, keys and the command task. Call once, first.
+pub fn start(cx: &mut gpui::App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", FocusNext, Some("Panel")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("Panel")),
+    ]);
+    let (tx, mut rx) = unbounded();
+    TX.with(|t| *t.borrow_mut() = Some(tx));
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Some(cmd) = rx.next().await {
+            let Some(app) = app() else { continue };
+            match cmd {
+                Cmd::Call(f) => f(app),
+                Cmd::Show => app.flyout.open(cx).await,
+                Cmd::Hide => {
+                    app.flyout.close();
+                    release_later(cx);
+                }
+                Cmd::Refresh => app.flyout.redraw(cx),
+                Cmd::Place(h) => app.flyout.place(h),
+                Cmd::Reveal => app.flyout.reveal(),
+                Cmd::Osd(c) => app.osd.run(c, cx).await,
+                Cmd::Release(generation) => release(generation, cx),
+                Cmd::Prewarm => app.flyout.prewarm_now(cx).await,
+            }
+        }
+    })
+    .detach();
+}
+
+// ---------- the GPU, only while a window is shown ----------
+//
+// The app starts headless: GPUI then has no Direct3D device and no vsync thread
+// waking it 60 times a second. Showing the panel or the indicator connects the
+// GPU; once both have been hidden for a while, their windows close and the GPU
+// is let go again.
+
+/// How long the windows (and the GPU) stay after the panel and indicator hide.
+const RELEASE_AFTER: Duration = Duration::from_secs(30);
+
+thread_local! {
+    /// Counts uses of the GPU, so a release planned before the last one is skipped.
+    static GPU_USES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Connects the GPU if the app is headless. Windows open only while connected.
+pub async fn ensure_gpu(cx: &mut AsyncApp) -> bool {
+    GPU_USES.set(GPU_USES.get() + 1);
+    if cx.update(|cx| cx.graphical_environment().is_some()) {
+        return true;
+    }
+    let task = cx.update(|cx| cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())));
+    match task.await {
+        Ok(()) => true,
+        Err(e) => {
+            log!("graphics unavailable: {e:#}");
+            false
+        }
+    }
+}
+
+/// Plans a release of the GPU, skipped if it is used again before then.
+pub fn release_later(cx: &mut AsyncApp) {
+    let uses = GPU_USES.get();
+    let timer = cx.background_executor().timer(RELEASE_AFTER);
+    cx.spawn(async move |_: &mut AsyncApp| {
+        timer.await;
+        send(Cmd::Release(uses));
+    })
+    .detach();
+}
+
+fn release(uses: u64, cx: &mut AsyncApp) {
+    let Some(app) = app() else { return };
+    if uses != GPU_USES.get() || app.flyout.is_visible() || app.osd.is_visible() {
+        return;
+    }
+    app.flyout.close_window(cx);
+    app.osd.close_window(cx);
+    if cx.update(|cx| cx.graphical_environment().is_some()) {
+        let task = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
+        cx.spawn(async move |_: &mut AsyncApp| {
+            if let Err(e) = task.await {
+                log!("releasing graphics: {e:#}");
+            }
+        })
+        .detach();
+    }
+}
+
+/// The window's HWND.
+pub fn hwnd_of(window: &Window) -> Option<HWND> {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+/// Rounded corners, and a border in the scheme's outline colour.
+pub fn frame(hwnd: HWND, t: &Theme) {
+    let corner = DWMWCP_ROUND;
+    let dark: i32 = t.dark as i32;
+    let border = Theme::colorref(t.outline_variant);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            4,
+        );
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
+    }
+}
+
+/// The work area and DPI scale of the monitor nearest `p`, and the monitor's left edge.
+pub fn monitor_at(p: POINT) -> (RECT, f32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (mi.rcWork, dx as f32 / 96.0, mi.rcMonitor.left)
+    }
+}
+
+/// Puts a window's client area (what shows) at `x, y` (and sizes it to `size`),
+/// in pixels. GPUI's popups keep the frame's invisible side and bottom borders,
+/// which stay outside.
+pub fn set_client_rect(hwnd: HWND, x: i32, y: i32, size: Option<(i32, i32)>, flags: SET_WINDOW_POS_FLAGS) {
+    let (mut wr, mut cr, mut origin) = (RECT::default(), RECT::default(), POINT::default());
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let _ = GetClientRect(hwnd, &mut cr);
+        let _ = ClientToScreen(hwnd, &mut origin);
+    }
+    let (left, top) = (origin.x - wr.left, origin.y - wr.top);
+    let right = (wr.right - wr.left) - cr.right - left;
+    let bottom = (wr.bottom - wr.top) - cr.bottom - top;
+    let (w, h, flags) = match size {
+        Some((w, h)) => (w + left + right, h + top + bottom, flags),
+        None => (0, 0, flags | SWP_NOSIZE),
+    };
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x - left, y - top, w, h, flags);
+    }
+}
+
+// ---------- the panel's state, used by the app ----------
 
 #[derive(Default)]
 pub struct Flyout {
-    hwnd: Cell<HWND>,
-    rt: RefCell<Option<ID2D1HwndRenderTarget>>,
-    dpi: Cell<f32>,
+    window: Cell<Option<WindowHandle<Panel>>>,
+    hwnd: Cell<Option<HWND>>,
     visible: Cell<bool>,
+    /// Drawn off-screen, waiting to be measured and moved into view.
+    reveal: Cell<bool>,
+    /// The height last asked for, so one frame doesn't ask twice.
+    requested: Cell<f32>,
+    /// Frames drawn since then at another height.
+    stale: Cell<u8>,
+    /// The page last on screen and its height: what the hidden window still shows.
+    last_shown: Cell<Option<(Page, f32)>>,
+    prewarmed: Cell<Option<Instant>>,
+    /// The tallest the panel may be on its monitor (DIPs).
+    max_h: Cell<f32>,
+    redraw_queued: Cell<bool>,
     hidden_at: Cell<Option<Instant>>,
     page: Cell<Page>,
     /// Where the back button of the About page leads.
     about_parent: Cell<Page>,
     section: Cell<Section>,
-    drag: Cell<Option<Hit>>,
-    press: Cell<Option<Hit>>,
-    hover: Cell<Option<Hit>>,
-    focus: Cell<Option<Hit>>,
-    tracking: Cell<bool>,
-    wheel: Cell<i32>,
-    scroll: Cell<f32>,
-    layout: RefCell<Layout>,
-    /// Page height (DIPs) the window was last sized for, and the window's height.
-    height: Cell<f32>,
-    view: Cell<f32>,
+    drag: Cell<Option<(usize, Setting)>>,
+    wheel: Cell<f32>,
+    scroll: ScrollHandle,
+    /// Keyboard focus in the pinned header and in the scrolling page.
+    head_focus: ui::Focus,
+    body_focus: ui::Focus,
 }
 
 impl Flyout {
-    pub fn create(&self) {
-        unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(flyout_wndproc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: w!("TizenCtlFlyout"),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                w!("TizenCtlFlyout"),
-                w!("Monitor brightness"),
-                WS_POPUP,
-                0,
-                0,
-                360,
-                300,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-            .expect("create flyout window");
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                std::mem::size_of_val(&corner) as u32,
-            );
-            self.hwnd.set(hwnd);
-        }
-        self.dpi.set(96.0);
-    }
-
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd.get()
-    }
-
     pub fn is_visible(&self) -> bool {
         self.visible.get()
     }
@@ -175,16 +323,14 @@ impl Flyout {
     }
 
     pub fn show(&self) {
-        let Some(app) = app() else { return };
-        self.position(app);
         self.visible.set(true);
-        unsafe {
-            let _ = ShowWindow(self.hwnd(), SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd());
-            let _ = InvalidateRect(Some(self.hwnd()), None, false);
+        self.reveal.set(true);
+        self.requested.set(-1.0);
+        if let Some(app) = app() {
+            app.osd.hide();
+            app.refresh_all(true);
         }
-        app.osd.hide();
-        app.refresh_all(true);
+        send(Cmd::Show);
     }
 
     /// Opens the panel on `page` (or switches to it), from the menu.
@@ -205,51 +351,31 @@ impl Flyout {
             return;
         }
         self.hidden_at.set(Some(Instant::now()));
-        self.reset_input();
+        self.reveal.set(false);
+        self.drag.set(None);
         self.page.set(Page::Main);
-        self.scroll.set(0.0);
+        self.scroll_to(0.0);
         if let Some(app) = app() {
             app.updater.dismiss();
         }
-        unsafe {
-            let _ = ReleaseCapture();
-            let _ = ShowWindow(self.hwnd(), SW_HIDE);
-        }
+        send(Cmd::Hide);
     }
 
-    fn reset_input(&self) {
-        self.drag.set(None);
-        self.press.set(None);
-        self.focus.set(None);
-        self.hover.set(None);
-    }
-
+    /// Draws the panel again (state changed).
     pub fn invalidate(&self) {
-        if self.visible.get() {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd()), None, false);
-            }
+        if self.visible.get() && !self.redraw_queued.replace(true) {
+            send(Cmd::Refresh);
         }
     }
 
-    /// The page or its size changed: resize keeping the anchor.
+    /// The page, the theme or the screen changed. The page is measured as it is
+    /// drawn, and the window follows its height.
     pub fn relayout(&self) {
-        if let (true, Some(app)) = (self.visible.get(), app()) {
-            self.position(app);
-            self.invalidate();
-        }
+        self.invalidate();
     }
 
-    /// Worker results can add or remove lines (errors, notes): resize when the
-    /// page's height changed.
+    /// Worker results can add or remove lines (errors, notes).
     pub fn refit(&self) {
-        let Some(app) = app() else { return };
-        if !self.visible.get() {
-            return;
-        }
-        if (self.compose(app, None).height - self.height.get()).abs() > 0.5 {
-            self.position(app);
-        }
         self.invalidate();
     }
 
@@ -258,7 +384,7 @@ impl Flyout {
         if let Page::Monitor(i) = self.page.get() {
             if i >= monitors {
                 self.page.set(Page::Main);
-                self.scroll.set(0.0);
+                self.scroll_to(0.0);
             }
         }
     }
@@ -274,8 +400,7 @@ impl Flyout {
             }
         }
         self.page.set(page);
-        self.scroll.set(0.0);
-        self.focus.set(None);
+        self.scroll_to(0.0);
         self.relayout();
     }
 
@@ -287,250 +412,23 @@ impl Flyout {
         self.go(to);
     }
 
-    fn position(&self, app: &App) {
-        let anchor = app.icon_rect().unwrap_or_else(|| {
-            let p = cursor_pos();
-            RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 }
-        });
-        let center = POINT { x: (anchor.left + anchor.right) / 2, y: (anchor.top + anchor.bottom) / 2 };
-        unsafe {
-            let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(hmon, &mut mi);
-            let (mut dx, mut dy) = (96u32, 96u32);
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let dpi = dx as f32;
-            self.dpi.set(dpi);
-            let scale = dpi / 96.0;
-            let m = (12.0 * scale) as i32;
-            let work = mi.rcWork;
-            let max_h = (((work.bottom - work.top - 2 * m) as f32 / scale).floor()).min(MAX_HEIGHT);
-            let height = self.compose(app, None).height;
-            let view = height.min(max_h);
-            self.height.set(height);
-            self.view.set(view);
-            self.scroll.set(self.scroll.get().clamp(0.0, (height - view).max(0.0)));
-            let w = (WIDTH * scale).round() as i32;
-            let h = (view * scale).round() as i32;
-            let y = if center.y >= work.bottom {
-                work.bottom - h - m
-            } else if center.y <= work.top {
-                work.top + m
-            } else {
-                (center.y - h / 2).clamp(work.top + m, (work.bottom - h - m).max(work.top + m))
-            };
-            let x = if center.x >= work.right {
-                work.right - w - m
-            } else if center.x <= work.left {
-                work.left + m
-            } else {
-                (center.x - w / 2).clamp(work.left + m, (work.right - w - m).max(work.left + m))
-            };
-            let _ = SetWindowPos(self.hwnd(), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
-            self.resize_target(w as u32, h as u32);
-        }
-        self.apply_frame(&app.theme.get());
+    fn scroll_to(&self, y: f32) {
+        let max = self.scroll.max_offset().y.as_f32();
+        self.scroll.set_offset(point(px(0.0), px(-y.clamp(0.0, max.max(0.0)))));
     }
 
-    /// Dark or light window frame, and a border in the scheme's outline colour.
-    fn apply_frame(&self, t: &Theme) {
-        let dark: i32 = t.dark as i32;
-        let border = Theme::colorref(t.outline_variant);
-        unsafe {
-            let _ = DwmSetWindowAttribute(self.hwnd(), DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), 4);
-            let _ = DwmSetWindowAttribute(self.hwnd(), DWMWA_BORDER_COLOR, (&border as *const u32).cast(), 4);
-        }
+    fn scroll_by(&self, dy: f32) {
+        self.scroll_to(-self.scroll.offset().y.as_f32() + dy);
     }
 
-    fn resize_target(&self, w: u32, h: u32) {
-        if let Some(rt) = self.rt.borrow().as_ref() {
-            unsafe {
-                let _ = rt.Resize(&D2D_SIZE_U { width: w.max(1), height: h.max(1) });
-            }
-        }
-    }
-
-    fn paint(&self) {
-        let Some(app) = app() else { return };
-        let hwnd = self.hwnd();
-        if self.rt.borrow().is_none() {
-            let mut rc = RECT::default();
-            unsafe {
-                let _ = GetClientRect(hwnd, &mut rc);
-            }
-            match app.gfx.create_target(hwnd, rc.right as u32, rc.bottom as u32, self.dpi.get()) {
-                Ok(rt) => *self.rt.borrow_mut() = Some(rt),
-                Err(_) => return,
-            }
-        }
-        let rt = self.rt.borrow().clone().unwrap();
-        let theme = app.theme.get();
-        let layout;
-        let result = unsafe {
-            rt.SetDpi(self.dpi.get(), self.dpi.get());
-            rt.BeginDraw();
-            rt.Clear(Some(&theme.bg));
-            let p = match Painter::new(&rt, &app.gfx) {
-                Ok(p) => p,
-                Err(_) => {
-                    let _ = rt.EndDraw(None, None);
-                    return;
-                }
-            };
-            layout = self.compose(app, Some(&p));
-            rt.EndDraw(None, None)
-        };
-        *self.layout.borrow_mut() = layout;
-        if let Err(e) = result {
-            if e.code() == D2DERR_RECREATE_TARGET {
-                *self.rt.borrow_mut() = None;
-                self.invalidate();
-            }
-        }
-    }
-
-    /// Lays out (and, with a painter, draws) the page: the pinned top bar, then
-    /// the content shifted by the scroll position and clipped below the bar.
-    fn compose(&self, app: &App, p: Option<&Painter>) -> Layout {
-        let input =
-            Input { hover: self.hover.get(), press: self.press.get(), focus: self.focus.get(), drag: self.drag.get() };
-        let t = app.theme.get();
-        let mut ui = Ui::new(p, t, &app.gfx, input);
-        let page = match self.page.get() {
-            Page::Monitor(i) if i >= app.mons.borrow().len() => Page::Main,
-            page => page,
-        };
-        let scroll = self.scroll.get();
-        ui.pinned = true;
-        pages::header(self, app, &mut ui, page, scroll > 0.0);
-        let header = ui.y;
-        ui.pinned = false;
-        let view = self.view.get();
-        if let Some(p) = p {
-            p.clip(Rect::new(0.0, header, WIDTH, (view - header).max(0.0)));
-            p.offset(-scroll);
-        }
-        pages::content(app, &mut ui, page);
-        let height = ui.y;
-        if let Some(p) = p {
-            p.offset(0.0);
-            p.unclip();
-            // A scroll indicator when the page doesn't fit.
-            let (content, visible) = (height - header, view - header);
-            if content > visible + 0.5 && visible > 0.0 {
-                let thumb = (visible * visible / content).max(32.0);
-                let y = header + scroll / (height - view) * (visible - thumb);
-                p.fill(Rect::new(WIDTH - 7.0, y + 4.0, 3.0, thumb - 8.0), 1.5, with_alpha(t.on_surface_variant, 0.5));
-            }
-        }
-        Layout { items: ui.items, header, height }
-    }
-
-    /// The control at (`x`, `y`) in window DIPs, and where it is on screen.
-    fn hit(&self, x: f32, y: f32) -> Option<(Rect, Hit)> {
-        let l = self.layout.borrow();
-        let scroll = self.scroll.get();
-        l.items.iter().find_map(|it| {
-            let r = if it.pinned {
-                it.rect
-            } else if y < l.header {
-                return None;
-            } else {
-                it.rect.down(-scroll)
-            };
-            r.contains(x, y).then_some((r, it.hit))
-        })
-    }
-
-    fn scale(&self) -> f32 {
-        self.dpi.get() / 96.0
-    }
-
-    fn client_dip(&self, lp: LPARAM) -> (f32, f32) {
-        let x = (lp.0 & 0xFFFF) as i16 as f32;
-        let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
-        (x / self.scale(), y / self.scale())
-    }
-
-    fn on_down(&self, x: f32, y: f32) {
-        let Some(app) = app() else { return };
-        self.focus.set(None);
-        let Some((r, h)) = self.hit(x, y) else {
-            self.invalidate();
-            return;
-        };
-        unsafe {
-            SetCapture(self.hwnd());
-        }
-        if let Hit::Slider { mon, setting } = h {
-            self.drag.set(Some(h));
-            app.set_value(mon, setting, slider_value(r, x, setting.range()));
-        } else {
-            self.press.set(Some(h));
-        }
-        self.invalidate();
-    }
-
-    fn on_move(&self, x: f32, y: f32) {
-        if !self.tracking.replace(true) {
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.hwnd(),
-                dwHoverTime: 0,
-            };
-            unsafe {
-                let _ = TrackMouseEvent(&mut tme);
-            }
-        }
-        if let (Some(Hit::Slider { mon, setting }), Some(app)) = (self.drag.get(), app()) {
-            let r =
-                self.layout.borrow().items.iter().find(|it| it.hit == Hit::Slider { mon, setting }).map(|it| it.rect);
-            if let Some(r) = r {
-                app.set_value(mon, setting, slider_value(r, x, setting.range()));
-            }
-            return;
-        }
-        let over = self.hit(x, y).map(|(_, h)| h);
-        if self.hover.replace(over) != over {
-            self.invalidate();
-        }
-    }
-
-    fn on_leave(&self) {
-        self.tracking.set(false);
-        if self.drag.get().is_none() && self.hover.replace(None).is_some() {
-            self.invalidate();
-        }
-    }
-
-    fn on_up(&self, x: f32, y: f32) {
-        let dragged = self.drag.replace(None).is_some();
-        let pressed = self.press.replace(None);
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-        if !dragged {
-            // A click counts where it ends on the control it started on.
-            if let (Some(h), Some((_, over))) = (pressed, self.hit(x, y)) {
-                if h == over {
-                    self.activate(h);
-                }
-            }
-        }
-        self.hover.set(self.hit(x, y).map(|(_, h)| h));
-        self.invalidate();
-    }
-
-    fn activate(&self, h: Hit) {
-        let Some(app) = app() else { return };
+    fn activate(&self, app: &App, h: Hit) {
         match h {
             Hit::Slider { .. } => {}
             Hit::Page(page) => self.go(page),
             Hit::Back => self.back(),
             Hit::Section(s) => {
                 self.section.set(s);
-                self.scroll.set(0.0);
+                self.scroll_to(0.0);
                 self.relayout();
             }
             Hit::Pair(i) => {
@@ -547,221 +445,481 @@ impl Flyout {
         self.invalidate();
     }
 
-    fn max_scroll(&self) -> f32 {
-        (self.height.get() - self.view.get()).max(0.0)
-    }
-
-    fn scroll_to(&self, s: f32) {
-        let s = s.clamp(0.0, self.max_scroll());
-        if (s - self.scroll.get()).abs() > 0.1 {
-            self.scroll.set(s);
-            // What is under the pointer moved.
-            let mut pt = cursor_pos();
-            unsafe {
-                let _ = ScreenToClient(self.hwnd(), &mut pt);
-            }
-            let over = self.hit(pt.x as f32 / self.scale(), pt.y as f32 / self.scale()).map(|(_, h)| h);
-            self.hover.set(over.filter(|_| self.tracking.get()));
-            self.invalidate();
-        }
-    }
-
-    fn on_wheel(&self, wp: WPARAM, lp: LPARAM) {
-        let Some(app) = app() else { return };
-        let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
-        let acc = self.wheel.get() + delta;
-        let notches = acc / 120;
-        self.wheel.set(acc % 120);
-        if notches == 0 {
-            return;
-        }
-        let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-        unsafe {
-            let _ = ScreenToClient(self.hwnd(), &mut pt);
-        }
-        let (x, y) = (pt.x as f32 / self.scale(), pt.y as f32 / self.scale());
-        match self.hit(x, y) {
-            Some((_, Hit::Slider { mon, setting })) => self.nudge(mon, setting, notches as i64),
-            _ if self.max_scroll() > 0.0 => self.scroll_to(self.scroll.get() - notches as f32 * WHEEL_STEP),
-            _ if self.page.get() == Page::Main => app.adjust_all(Setting::Backlight, notches as i64),
-            _ => {}
-        }
-    }
-
     /// Moves one slider by `delta` (with linking, like dragging it).
-    fn nudge(&self, mon: usize, setting: Setting, delta: i64) {
-        let Some(app) = app() else { return };
+    fn nudge(app: &App, mon: usize, setting: Setting, delta: i64) {
         let cur = app.mons.borrow().get(mon).and_then(|m| m.values.get(&setting).copied());
         if let Some(c) = cur {
             app.set_value(mon, setting, c.saturating_add(delta));
         }
     }
 
-    /// Tab and Shift+Tab: the next or previous control in reading order (the top
-    /// bar, then top to bottom and left to right), scrolled into view.
-    fn move_focus(&self, forward: bool) {
-        let next = {
-            let l = self.layout.borrow();
-            let mut items = l.items.clone();
-            items.sort_by(|a, b| {
-                (!a.pinned, a.rect.y, a.rect.x)
-                    .partial_cmp(&(!b.pinned, b.rect.y, b.rect.x))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let n = items.len();
-            if n == 0 {
-                return;
-            }
-            let at = self.focus.get().and_then(|f| items.iter().position(|it| it.hit == f));
-            let k = match (at, forward) {
-                (None, true) => 0,
-                (None, false) => n - 1,
-                (Some(k), true) => (k + 1) % n,
-                (Some(k), false) => (k + n - 1) % n,
-            };
-            items[k]
-        };
-        self.focus.set(Some(next.hit));
-        if !next.pinned {
-            let header = self.layout.borrow().header;
-            let (top, bottom) = (self.scroll.get() + header, self.scroll.get() + self.view.get());
-            if next.rect.y < top + 8.0 {
-                self.scroll_to(next.rect.y - header - 8.0);
-            } else if next.rect.bottom() > bottom - 8.0 {
-                self.scroll_to(next.rect.bottom() - self.view.get() + 8.0);
-            }
-        }
-        self.invalidate();
+    // ---------- the window (in the command task, never inside GPUI) ----------
+
+    fn hwnd(&self) -> Option<HWND> {
+        self.hwnd.get()
     }
 
-    fn on_key(&self, vk: u16) {
-        let Some(app) = app() else { return };
-        let step = app.cfg.borrow().general.step.saturating_abs().max(1);
-        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-        let slider = match self.focus.get() {
-            Some(Hit::Slider { mon, setting }) => Some((mon, setting)),
-            _ => None,
+    /// The panel's window, created hidden if there is none.
+    async fn window(&self, cx: &mut AsyncApp) -> Option<WindowHandle<Panel>> {
+        if let Some(h) = self.window.get() {
+            return Some(h);
+        }
+        self.last_shown.set(None);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.0), px(OFFSCREEN_Y as f32)),
+                size: gpui::size(px(WIDTH), px(400.0)),
+            })),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Opaque,
+            ..Default::default()
         };
-        let main = self.page.get() == Page::Main;
-        let v = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| vk == k.0;
-        if v(VK_ESCAPE) {
-            if main {
-                self.hide();
-            } else {
-                self.back();
+        let task = cx.update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| Panel::new(window, cx))));
+        let h = task.await.ok()?;
+        self.hwnd.set(h.update(cx, |_, window, _| hwnd_of(window)).ok().flatten());
+        self.window.set(Some(h));
+        Some(h)
+    }
+
+    /// The pointer is over the tray icon: get the GPU and the window ready, so a
+    /// click opens the panel at once. Let go again later if no click comes.
+    pub fn prewarm(&self) {
+        let recent = self.prewarmed.get().is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+        if !self.visible.get() && !recent {
+            self.prewarmed.set(Some(Instant::now()));
+            send(Cmd::Prewarm);
+        }
+    }
+
+    async fn prewarm_now(&self, cx: &mut AsyncApp) {
+        if !self.visible.get() && ensure_gpu(cx).await && self.window(cx).await.is_some() {
+            release_later(cx);
+        }
+    }
+
+    async fn open(&self, cx: &mut AsyncApp) {
+        if !self.visible.get() || !ensure_gpu(cx).await {
+            return;
+        }
+        let center = self.anchor_center();
+        let (work, scale, left) = monitor_at(center);
+        self.max_h.set(Self::max_height(work, scale));
+        let Some(handle) = self.window(cx).await else { return };
+        let (Some(hwnd), Some(app)) = (self.hwnd(), app()) else { return };
+        let _ = handle.update(cx, |panel, window, cx| {
+            window.focus(&panel.focus, cx);
+            window.refresh();
+        });
+        let w = (WIDTH * scale).round() as i32;
+        match self.last_shown.get() {
+            // The page it last showed, still on the window: show it right away,
+            // at that size. The next frame brings it up to date.
+            Some((page, h)) if page == self.page.get() => {
+                self.reveal.set(false);
+                self.requested.set(h);
+                let (x, y, w, hp) = Self::position(center, work, scale, h);
+                frame(hwnd, &app.theme.get());
+                set_client_rect(hwnd, x, y, Some((w, hp)), SWP_SHOWWINDOW);
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
             }
-        } else if v(VK_TAB) {
-            self.move_focus(!shift);
-        } else if v(VK_RETURN) || v(VK_SPACE) {
-            if let Some(h) = self.focus.get() {
-                self.activate(h);
-            }
-        } else if let Some((mon, setting)) = slider {
-            let (lo, hi) = setting.range();
-            match vk {
-                k if k == VK_UP.0 || k == VK_RIGHT.0 => self.nudge(mon, setting, 1),
-                k if k == VK_DOWN.0 || k == VK_LEFT.0 => self.nudge(mon, setting, -1),
-                k if k == VK_PRIOR.0 => self.nudge(mon, setting, step),
-                k if k == VK_NEXT.0 => self.nudge(mon, setting, -step),
-                k if k == VK_HOME.0 => app.set_value(mon, setting, lo),
-                k if k == VK_END.0 => app.set_value(mon, setting, hi),
-                _ => {}
-            }
-        } else if main {
-            match vk {
-                k if k == VK_UP.0 || k == VK_RIGHT.0 => app.adjust_all(Setting::Backlight, 1),
-                k if k == VK_DOWN.0 || k == VK_LEFT.0 => app.adjust_all(Setting::Backlight, -1),
-                k if k == VK_PRIOR.0 => app.adjust_all(Setting::Backlight, step),
-                k if k == VK_NEXT.0 => app.adjust_all(Setting::Backlight, -step),
-                _ => {}
-            }
-        } else {
-            let page = self.view.get() - self.layout.borrow().header - 48.0;
-            match vk {
-                k if k == VK_UP.0 => self.scroll_to(self.scroll.get() - 48.0),
-                k if k == VK_DOWN.0 => self.scroll_to(self.scroll.get() + 48.0),
-                k if k == VK_PRIOR.0 => self.scroll_to(self.scroll.get() - page),
-                k if k == VK_NEXT.0 => self.scroll_to(self.scroll.get() + page),
-                k if k == VK_HOME.0 => self.scroll_to(0.0),
-                k if k == VK_END.0 => self.scroll_to(self.max_scroll()),
-                _ => {}
+            // Otherwise off-screen first, so GPUI draws (and measures) the page
+            // before anyone sees it.
+            _ => {
+                let h = (self.max_h.get().min(400.0) * scale).round() as i32;
+                set_client_rect(hwnd, left, OFFSCREEN_Y, Some((w, h)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
+    }
+
+    /// Closes the window (the GPU is about to go).
+    fn close_window(&self, cx: &mut AsyncApp) {
+        if let Some(h) = self.window.take() {
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+        }
+        self.hwnd.set(None);
+        self.last_shown.set(None);
+    }
+
+    fn close(&self) {
+        if let (false, Some(hwnd)) = (self.visible.get(), self.hwnd()) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn redraw(&self, cx: &mut AsyncApp) {
+        self.redraw_queued.set(false);
+        if let Some(h) = self.window.get() {
+            let _ = h.update(cx, |_, window, _| window.refresh());
+        }
+    }
+
+    fn anchor_center(&self) -> POINT {
+        let anchor = app().and_then(|a| a.icon_rect()).unwrap_or_else(|| {
+            let p = cursor_pos();
+            RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 }
+        });
+        POINT { x: (anchor.left + anchor.right) / 2, y: (anchor.top + anchor.bottom) / 2 }
+    }
+
+    fn max_height(work: RECT, scale: f32) -> f32 {
+        let m = (12.0 * scale) as i32;
+        (((work.bottom - work.top - 2 * m) as f32 / scale).floor()).min(MAX_HEIGHT)
+    }
+
+    /// Called as the page is drawn: the window should be `header + content` tall.
+    fn measured(&self, header: f32, content: f32, viewport: f32) {
+        if !self.visible.get() || self.max_h.get() <= 0.0 {
+            return;
+        }
+        let want = (header + content).min(self.max_h.get().max(header)).ceil();
+        if (want - viewport).abs() <= 1.0 {
+            self.stale.set(0);
+            if self.reveal.replace(false) {
+                send(Cmd::Reveal);
+            } else {
+                self.last_shown.set(Some((self.page.get(), want)));
+            }
+        } else if (self.requested.get() - want).abs() > 0.5 {
+            self.requested.set(want);
+            self.stale.set(0);
+            send(Cmd::Place(want));
+        } else if self.reveal.get() && self.stale.replace(self.stale.get() + 1) >= 2 {
+            // Asked for this size twice and didn't get it: show what there is.
+            self.reveal.set(false);
+            send(Cmd::Reveal);
+        }
+    }
+
+    /// Sizes the window to `h` DIPs: off-screen while it waits to be revealed,
+    /// else next to the tray icon.
+    fn place(&self, h: f32) {
+        let Some(hwnd) = self.hwnd() else { return };
+        if !self.visible.get() {
+            return;
+        }
+        let center = self.anchor_center();
+        let (work, scale, left) = monitor_at(center);
+        self.max_h.set(Self::max_height(work, scale));
+        let (x, y, w, hp) = Self::position(center, work, scale, h);
+        let (x, y) = if self.reveal.get() { (left, OFFSCREEN_Y) } else { (x, y) };
+        set_client_rect(hwnd, x, y, Some((w, hp)), SWP_NOACTIVATE);
+    }
+
+    /// Drawn at its size off-screen: move it (only move) next to the tray icon.
+    fn reveal(&self) {
+        let (Some(hwnd), Some(app)) = (self.hwnd(), app()) else { return };
+        if !self.visible.get() {
+            return;
+        }
+        let center = self.anchor_center();
+        let (work, scale, _) = monitor_at(center);
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        let (x, y, _, _) = Self::position(center, work, scale, client.bottom as f32 / scale);
+        frame(hwnd, &app.theme.get());
+        set_client_rect(hwnd, x, y, None, SWP_SHOWWINDOW);
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Where a panel `h` DIPs tall goes: by the tray icon, inside the work area.
+    fn position(center: POINT, work: RECT, scale: f32, h: f32) -> (i32, i32, i32, i32) {
+        let m = (12.0 * scale) as i32;
+        let w = (WIDTH * scale).round() as i32;
+        let h = (h * scale).round() as i32;
+        let y = if center.y >= work.bottom {
+            work.bottom - h - m
+        } else if center.y <= work.top {
+            work.top + m
+        } else {
+            (center.y - h / 2).clamp(work.top + m, (work.bottom - h - m).max(work.top + m))
+        };
+        let x = if center.x >= work.right {
+            work.right - w - m
+        } else if center.x <= work.left {
+            work.left + m
+        } else {
+            (center.x - w / 2).clamp(work.left + m, (work.right - w - m).max(work.left + m))
+        };
+        (x, y, w, h)
     }
 }
 
-pub extern "system" fn flyout_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let Some(app) = app() else { return unsafe { DefWindowProcW(hwnd, msg, wp, lp) } };
+// ---------- event entry points for the widgets (inside GPUI: they defer) ----------
+
+/// A control was clicked, or pressed with Enter or Space.
+pub fn activate(hit: Hit) {
+    later(move |app| app.flyout.activate(app, hit));
+}
+
+pub fn dragging() -> Option<(usize, Setting)> {
+    app().and_then(|a| a.flyout.drag.get())
+}
+
+pub fn start_drag(mon: usize, setting: Setting, value: i64) {
+    if let Some(app) = app() {
+        app.flyout.drag.set(Some((mon, setting)));
+    }
+    later(move |app| app.set_value(mon, setting, value));
+}
+
+/// Wheel notches over a slider: one step per notch.
+pub fn wheel(mon: usize, setting: Setting, lines: f32) {
+    let Some(app) = app() else { return };
+    let acc = app.flyout.wheel.get() + lines / lines_per_notch();
+    let notches = acc.trunc();
+    app.flyout.wheel.set(acc - notches);
+    if notches != 0.0 {
+        later(move |app| Flyout::nudge(app, mon, setting, notches as i64));
+    }
+}
+
+/// Windows' "lines per wheel notch" setting (3 unless changed).
+fn lines_per_notch() -> f32 {
+    let mut lines = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&mut lines as *mut u32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    lines.clamp(1, 100) as f32
+}
+
+/// Keys on a focused slider. True if the key was used.
+pub fn slider_key(mon: usize, setting: Setting, key: &str) -> bool {
+    let step = app().map(|a| a.cfg.borrow().general.step.saturating_abs().max(1)).unwrap_or(1);
+    let (lo, hi) = setting.range();
+    let f: Box<dyn FnOnce(&'static App)> = match key {
+        "up" | "right" => Box::new(move |a| Flyout::nudge(a, mon, setting, 1)),
+        "down" | "left" => Box::new(move |a| Flyout::nudge(a, mon, setting, -1)),
+        "pageup" => Box::new(move |a| Flyout::nudge(a, mon, setting, step)),
+        "pagedown" => Box::new(move |a| Flyout::nudge(a, mon, setting, -step)),
+        "home" => Box::new(move |a| a.set_value(mon, setting, lo)),
+        "end" => Box::new(move |a| a.set_value(mon, setting, hi)),
+        _ => return false,
+    };
+    send(Cmd::Call(f));
+    true
+}
+
+/// Keys anywhere else in the panel.
+fn panel_key(key: &str, f: &Flyout) {
+    let main = f.page.get() == Page::Main;
+    let step = app().map(|a| a.cfg.borrow().general.step.saturating_abs().max(1)).unwrap_or(1);
+    if key == "escape" {
+        later(move |app| if main { app.flyout.hide() } else { app.flyout.back() });
+        return;
+    }
+    if main {
+        let delta = match key {
+            "up" | "right" => 1,
+            "down" | "left" => -1,
+            "pageup" => step,
+            "pagedown" => -step,
+            _ => return,
+        };
+        later(move |app| app.adjust_all(Setting::Backlight, delta));
+        return;
+    }
+    let view = f.scroll.bounds().size.height.as_f32() - 48.0;
+    match key {
+        "up" => f.scroll_by(-48.0),
+        "down" => f.scroll_by(48.0),
+        "pageup" => f.scroll_by(-view),
+        "pagedown" => f.scroll_by(view),
+        "home" => f.scroll_to(0.0),
+        "end" => f.scroll_to(f32::MAX),
+        _ => return,
+    }
+    f.invalidate();
+}
+
+/// After Tab or Shift+Tab: scrolls the focused control into view, unless it is in
+/// the pinned header.
+fn reveal_focused(window: &Window, cx: &gpui::App) {
+    let (Some(app), Some(focused)) = (app(), window.focused(cx)) else { return };
     let f = &app.flyout;
-    match msg {
-        WM_PAINT => {
-            f.paint();
-            unsafe {
-                let _ = ValidateRect(Some(hwnd), None);
+    let Some(b) = f.body_focus.bounds(&focused) else { return };
+    let view = f.scroll.bounds();
+    let (top, bottom) = (view.top().as_f32() + 8.0, view.bottom().as_f32() - 8.0);
+    let (y0, y1) = (b.top().as_f32(), b.bottom().as_f32());
+    if y0 < top {
+        f.scroll_by(y0 - top);
+    } else if y1 > bottom {
+        // A control taller than the view shows its top.
+        f.scroll_by((y1 - bottom).min(y0 - top));
+    }
+}
+
+// ---------- the view ----------
+
+pub struct Panel {
+    focus: FocusHandle,
+    _activation: Subscription,
+    _focus_lost: Subscription,
+}
+
+impl Panel {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Panel {
+        // Clicking anywhere else closes the panel.
+        let activation = cx.observe_window_activation(window, |_, window, _| {
+            if !window.is_window_active() {
+                later(|app| {
+                    if !app.flyout.reveal.get() {
+                        app.flyout.hide();
+                    }
+                });
             }
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_SIZE => {
-            f.resize_target(lo_word(lp.0), ((lp.0 >> 16) & 0xFFFF) as u32);
-            LRESULT(0)
-        }
-        WM_ACTIVATE => {
-            if lo_word(wp.0 as isize) == WA_INACTIVE {
-                f.hide();
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (x, y) = f.client_dip(lp);
-            f.on_down(x, y);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = f.client_dip(lp);
-            f.on_move(x, y);
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            f.on_leave();
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = f.client_dip(lp);
-            f.on_up(x, y);
-            LRESULT(0)
-        }
-        WM_CAPTURECHANGED => {
-            // Capture taken away mid-click (another window, a menu): no click.
-            if f.drag.replace(None).is_some() || f.press.replace(None).is_some() {
-                f.invalidate();
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            f.on_wheel(wp, lp);
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            f.on_key(wp.0 as u16);
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let p = cursor_pos();
-            app.show_menu(p.x, p.y);
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            // The display's scale changed while the panel is open: `position`
-            // takes the new DPI and size from the monitor it sits on.
-            f.relayout();
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            f.hide();
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        });
+        // The focused control went away with its page: the panel takes the keys, and
+        // Tab starts again from the top.
+        let focus_lost = cx.on_focus_lost(window, |panel: &mut Panel, window, cx| window.focus(&panel.focus, cx));
+        Panel { focus: cx.focus_handle(), _activation: activation, _focus_lost: focus_lost }
+    }
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = crate::app::app() else { return div() };
+        let f = &app.flyout;
+        let t = app.theme.get();
+        let page = match f.page.get() {
+            Page::Monitor(i) if i >= app.mons.borrow().len() => Page::Main,
+            page => page,
+        };
+        let scroll = -f.scroll.offset().y.as_f32();
+        let mut head = Ui::new(t, &f.head_focus, cx);
+        pages::header(f, app, &mut head, page, scroll > 0.5);
+        let mut body = Ui::new(t, &f.body_focus, cx);
+        pages::content(app, &mut body, page);
+        let header = if matches!(page, Page::Monitor(_)) { TOP_BAR_H + TABS_H } else { TOP_BAR_H };
+
+        // A scroll indicator when the page doesn't fit.
+        let view = window.viewport_size().height.as_f32() - header;
+        let max = f.scroll.max_offset().y.as_f32();
+        let thumb = (max > 0.5 && view > 0.0).then(|| {
+            let content = view + max;
+            let h = (view * view / content).max(32.0);
+            let y = header + scroll / max * (view - h);
+            div()
+                .absolute()
+                .left(px(WIDTH - 7.0))
+                .top(px(y + 4.0))
+                .w(px(3.0))
+                .h(px(h - 8.0))
+                .rounded_full()
+                .bg(hsla(with_alpha(t.on_surface_variant, 0.5)))
+        });
+
+        let content = div()
+            // Called once the page is laid out. A scrolling container keeps its
+            // children's bounds in the scroll handle, not in the argument.
+            .on_children_prepainted(move |_: Vec<Bounds<Pixels>>, window, _| {
+                if let Some(app) = crate::app::app() {
+                    if let Some(b) = app.flyout.scroll.bounds_for_item(0) {
+                        let viewport = window.viewport_size().height.as_f32();
+                        app.flyout.measured(header, b.size.height.as_f32(), viewport);
+                    }
+                }
+            })
+            .id("page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&f.scroll)
+            .on_scroll(move |ev, _, _| {
+                // A page that fits: the wheel changes the brightness instead.
+                if let (Page::Main, Some(app)) = (page, crate::app::app()) {
+                    if app.flyout.scroll.max_offset().y.as_f32() <= 0.5 {
+                        let lines = match ev.delta {
+                            ScrollDelta::Lines(p) => p.y,
+                            ScrollDelta::Pixels(p) => p.y.as_f32() / 40.0,
+                        };
+                        let acc = app.flyout.wheel.get() + lines / lines_per_notch();
+                        let notches = acc.trunc();
+                        app.flyout.wheel.set(acc - notches);
+                        if notches != 0.0 {
+                            later(move |app| app.adjust_all(Setting::Backlight, notches as i64));
+                        }
+                    }
+                }
+            })
+            .child(div().w_full().flex().flex_col().children(body.finish()));
+
+        // Slider drags follow the pointer anywhere, until the button is let go.
+        let drags = canvas(
+            |_, _, _| (),
+            |_, _, window, _| {
+                window.on_mouse_event(|ev: &MouseMoveEvent, phase, _, _| {
+                    if phase != DispatchPhase::Bubble || ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    if let Some((mon, setting)) = dragging() {
+                        let v = slider_value(ev.position.x.as_f32(), setting.range());
+                        later(move |app| app.set_value(mon, setting, v));
+                    }
+                });
+                window.on_mouse_event(|ev: &MouseUpEvent, phase, _, _| {
+                    if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                        if let Some(app) = crate::app::app() {
+                            if app.flyout.drag.replace(None).is_some() {
+                                app.flyout.invalidate();
+                            }
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
+        div()
+            .size_full()
+            .relative()
+            .bg(hsla(t.bg))
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .key_context("Panel")
+            .on_action(|_: &FocusNext, window, cx| {
+                window.focus_next(cx);
+                reveal_focused(window, cx);
+            })
+            .on_action(|_: &FocusPrev, window, cx| {
+                window.focus_prev(cx);
+                reveal_focused(window, cx);
+            })
+            .on_key_down(|ev, _, _| {
+                if let Some(app) = crate::app::app() {
+                    panel_key(ev.keystroke.key.as_str(), &app.flyout);
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, _| {
+                later(|app| {
+                    let p = cursor_pos();
+                    app.show_menu(p.x, p.y);
+                })
+            })
+            .children(head.finish())
+            .child(content)
+            .children(thumb)
+            .child(drags)
     }
 }
 
@@ -799,5 +957,18 @@ mod tests {
         f.go(Page::Monitor(1));
         f.clamp_page(1);
         assert_eq!(f.page.get(), Page::Main);
+    }
+
+    #[test]
+    fn panel_sits_by_the_tray_inside_the_work_area() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        // Taskbar at the bottom: above the icon, a margin from the edges.
+        let (x, y, w, h) = Flyout::position(POINT { x: 1800, y: 1050 }, work, 1.0, 300.0);
+        assert_eq!((w, h), (360, 300));
+        assert_eq!(y, 1032 - 300 - 12);
+        assert_eq!(x, 1920 - 360 - 12);
+        // 150% scale: sizes in pixels.
+        let (_, _, w, h) = Flyout::position(POINT { x: 1800, y: 1050 }, work, 1.5, 300.0);
+        assert_eq!((w, h), (540, 450));
     }
 }

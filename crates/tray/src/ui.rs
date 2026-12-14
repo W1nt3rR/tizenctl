@@ -1,13 +1,46 @@
-//! Material 3 widgets for the panel: the top bar, tabs, grouped list rows (with a
-//! switch, slider, segmented button, filter chips or buttons) and notice cards.
+//! Material 3 widgets for the panel, as GPUI elements: the top bar, tabs, grouped
+//! list rows (with a switch, slider, segmented button, filter chips or buttons)
+//! and notice cards.
 //!
-//! A `Ui` lays out and, given a painter, draws one page in a single pass from top
-//! to bottom, recording where each control is. Clicks, hover and keyboard focus
-//! are matched against those records, so they always agree with the screen.
+//! A `Ui` collects a page's elements from top to bottom. GPUI lays them out, and
+//! gives hover, press and keyboard focus (Tab, Enter, Space) to every control.
+//! Clicks go to [`crate::flyout::activate`], outside GPUI's update.
 
-use crate::flyout::Hit;
-use crate::gfx::{glyph, with_alpha, Align, Gfx, Painter, Rect};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, px, AnyElement, Bounds, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton, Pixels,
+    ScrollDelta, SharedString, Stateful,
+};
+use tizen_core::Setting;
+
+use crate::flyout::{self, Hit};
 use crate::theme::{Color, Theme};
+
+/// Glyphs from Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10),
+/// standing in for their Material Symbols counterparts.
+pub mod glyph {
+    pub const SUN: &str = "\u{E706}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const BACK: &str = "\u{E72B}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const ERROR: &str = "\u{E783}";
+    pub const SYNC: &str = "\u{E895}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const LAUNCH: &str = "\u{E8A7}";
+    pub const MONITOR: &str = "\u{E7F4}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const PLAY: &str = "\u{E768}";
+    pub const DOCUMENT: &str = "\u{E8A5}";
+    pub const CODE: &str = "\u{E943}";
+    pub const CHECK_CIRCLE: &str = "\u{E930}";
+}
 
 /// Panel width in DIPs: a compact (phone-width) Material layout.
 pub const WIDTH: f32 = 360.0;
@@ -16,6 +49,9 @@ const MARGIN: f32 = 12.0;
 /// From a row's edge to its content.
 const PAD: f32 = 16.0;
 const GROUP_W: f32 = WIDTH - 2.0 * MARGIN;
+/// A slider's left edge in the window, and its width (rows are full width).
+pub const SLIDER_X: f32 = MARGIN + PAD;
+pub const SLIDER_W: f32 = GROUP_W - 2.0 * PAD;
 /// Between the rows of a group, and the radii of a group's outer and inner corners.
 const GAP: f32 = 2.0;
 const R_OUTER: f32 = 20.0;
@@ -25,32 +61,172 @@ const HOVER: f32 = 0.08;
 const PRESS: f32 = 0.10;
 const DIM: f32 = 0.38;
 const DIM_FILL: f32 = 0.12;
-/// Line heights of a row's headline and supporting text.
-const LINE: f32 = 24.0;
-const SUB_LINE: f32 = 20.0;
-const ONE_LINE_ROW: f32 = 56.0;
 const BUTTON_H: f32 = 40.0;
 const CHIP_H: f32 = 32.0;
-/// Room for a check mark in a chip or segment: an 18 dp icon and an 8 dp gap.
-const CHECK_W: f32 = 26.0;
+/// Heights of the pinned top bar and of a monitor page's tabs.
+pub const TOP_BAR_H: f32 = 56.0;
+pub const TABS_H: f32 = 48.0;
 
-/// A control on screen. `pinned` ones (the top bar, tabs) don't scroll.
-#[derive(Debug, Clone, Copy)]
-pub struct Item {
-    pub rect: Rect,
-    pub hit: Hit,
-    pub pinned: bool,
+// ---------- type and colour ----------
+
+/// Font families, picked once from what Windows has: Segoe UI Variable and
+/// Segoe Fluent Icons on Windows 11, Segoe UI and Segoe MDL2 Assets on Windows 10.
+static FONTS: OnceLock<(SharedString, SharedString)> = OnceLock::new();
+
+fn fonts() -> &'static (SharedString, SharedString) {
+    FONTS.get_or_init(|| {
+        // The installed-fonts list in the registry: much cheaper than asking
+        // DirectWrite for every font family.
+        let installed = |name: &str| {
+            tizen_core::registry::read_string(
+                windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+                &format!("{name} (TrueType)"),
+            )
+            .is_some()
+        };
+        let text = if installed("Segoe UI Variable") { "Segoe UI Variable Text" } else { "Segoe UI" };
+        let icons = if installed("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
+        (text.into(), icons.into())
+    })
 }
 
-/// Pointer and keyboard state, drawn as state layers and focus rings.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Input {
-    pub hover: Option<Hit>,
-    pub press: Option<Hit>,
-    /// Keyboard focus; only set after Tab, so the ring isn't shown for clicks.
-    pub focus: Option<Hit>,
-    pub drag: Option<Hit>,
+/// The Material 3 type scale (sizes and line heights in DIPs; "medium" is weight 500).
+#[derive(Clone, Copy)]
+pub enum Type {
+    HeadlineSmall,
+    TitleLarge,
+    TitleMedium,
+    TitleSmall,
+    BodyLarge,
+    BodyMedium,
+    BodySmall,
+    LabelLarge,
 }
+
+impl Type {
+    fn metrics(self) -> (f32, f32, bool) {
+        match self {
+            Type::HeadlineSmall => (24.0, 32.0, false),
+            Type::TitleLarge => (22.0, 28.0, false),
+            Type::TitleMedium => (16.0, 24.0, true),
+            Type::TitleSmall => (14.0, 20.0, true),
+            Type::BodyLarge => (16.0, 24.0, false),
+            Type::BodyMedium => (14.0, 20.0, false),
+            Type::BodySmall => (12.0, 16.0, false),
+            Type::LabelLarge => (14.0, 20.0, true),
+        }
+    }
+}
+
+pub fn hsla(c: Color) -> Hsla {
+    c.into()
+}
+
+pub fn with_alpha(c: Color, a: f32) -> Color {
+    Color { a, ..c }
+}
+
+/// `layer` at `alpha` over an opaque `base`: Material's state layers.
+fn over(base: Color, layer: Color, alpha: f32) -> Color {
+    let mix = |b: f32, l: f32| b + (l - b) * alpha;
+    Color { r: mix(base.r, layer.r), g: mix(base.g, layer.g), b: mix(base.b, layer.b), a: base.a }
+}
+
+/// Text in one style and colour; trimmed with an ellipsis unless `wrap`.
+pub fn text(s: impl Into<SharedString>, ty: Type, c: Color) -> Div {
+    let (size, line, medium) = ty.metrics();
+    div()
+        .font_family(fonts().0.clone())
+        .text_size(px(size))
+        .line_height(px(line))
+        .font_weight(if medium { FontWeight(500.0) } else { FontWeight::NORMAL })
+        .text_color(hsla(c))
+        .child(s.into())
+}
+
+fn line(s: impl Into<SharedString>, ty: Type, c: Color) -> Div {
+    text(s, ty, c).min_w_0().truncate()
+}
+
+/// An icon glyph centred in a `box_size` square.
+pub fn icon(glyph: &'static str, size: f32, box_size: f32, c: Color) -> Div {
+    div()
+        .flex_shrink_0()
+        .size(px(box_size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(fonts().1.clone())
+        .text_size(px(size))
+        .line_height(px(box_size))
+        .text_color(hsla(c))
+        .child(glyph)
+}
+
+fn id(hit: Hit, n: usize) -> ElementId {
+    ElementId::Name(SharedString::from(format!("{hit:?}#{n}")))
+}
+
+/// Keyboard focus in one part of the panel: a handle per control, kept across
+/// frames by element id, and where each control was drawn in the last frame.
+#[derive(Default)]
+pub struct Focus {
+    handles: RefCell<HashMap<ElementId, FocusHandle>>,
+    drawn: RefCell<Vec<(FocusHandle, Bounds<Pixels>)>>,
+}
+
+impl Focus {
+    /// Where the control with focus handle `h` was drawn, in window coordinates.
+    pub fn bounds(&self, h: &FocusHandle) -> Option<Bounds<Pixels>> {
+        self.drawn.borrow().iter().find(|(x, _)| x == h).map(|(_, b)| *b)
+    }
+}
+
+/// A control's stop in the Tab order.
+struct Tab {
+    handle: FocusHandle,
+    focus: &'static Focus,
+}
+
+impl Tab {
+    /// Makes `el` focusable, and records where it is drawn so that the panel can
+    /// scroll it into view.
+    fn apply(self, el: Stateful<Div>) -> Stateful<Div> {
+        let Tab { handle, focus } = self;
+        let drawn = handle.clone();
+        el.track_focus(&handle).child(
+            canvas(move |b, _, _| focus.drawn.borrow_mut().push((drawn, b)), |_, _, _, _| {})
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+        )
+    }
+}
+
+/// Makes `el` clickable: clicks (and Enter or Space when focused) run `hit`.
+fn clickable(el: Stateful<Div>, hit: Hit, tab: Tab) -> Stateful<Div> {
+    tab.apply(el).on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        flyout::activate(hit);
+    })
+}
+
+/// A clickable control with a 2 dp focus ring, in a border that is otherwise clear.
+fn control(el: Stateful<Div>, hit: Hit, ring: Color, tab: Tab) -> Stateful<Div> {
+    clickable(el, hit, tab)
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |s| s.border_color(hsla(ring)))
+}
+
+/// A clickable control that has its own outline: the outline becomes the ring.
+fn outlined_control(el: Stateful<Div>, hit: Hit, ring: Color, tab: Tab) -> Stateful<Div> {
+    clickable(el, hit, tab).focus_visible(move |s| s.border_color(hsla(ring)))
+}
+
+// ---------- widget descriptions ----------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -129,7 +305,8 @@ pub struct Slider {
     pub value: Option<i64>,
     pub range: (i64, i64),
     pub enabled: bool,
-    pub hit: Hit,
+    pub mon: usize,
+    pub setting: Setting,
     pub size: Size,
     /// Drawn inside the track (medium size).
     pub icon: Option<&'static str>,
@@ -231,61 +408,51 @@ pub struct Notice<'s> {
     pub button: Option<Button<'s>>,
 }
 
-/// The value a slider in `r` has at `x`.
-pub fn slider_value(r: Rect, x: f32, (lo, hi): (i64, i64)) -> i64 {
-    let f = ((x - r.x - 2.0) / (r.w - 4.0).max(1.0)).clamp(0.0, 1.0);
+/// The value a slider has at `x` (window DIPs).
+pub fn slider_value(x: f32, (lo, hi): (i64, i64)) -> i64 {
+    let f = ((x - SLIDER_X - 2.0) / (SLIDER_W - 4.0)).clamp(0.0, 1.0);
     lo + (f * (hi - lo) as f32).round() as i64
 }
 
+// ---------- the page builder ----------
+
 pub struct Ui<'a> {
-    p: Option<&'a Painter<'a>>,
     pub t: Theme,
-    pub g: &'a Gfx,
-    pub items: Vec<Item>,
-    pub y: f32,
-    /// Controls added now don't scroll.
-    pub pinned: bool,
-    input: Input,
+    items: Vec<AnyElement>,
+    /// Numbers element ids, so two controls with the same action stay apart.
+    ids: usize,
+    focus: &'static Focus,
+    cx: &'a gpui::App,
 }
 
 impl<'a> Ui<'a> {
-    pub fn new(p: Option<&'a Painter<'a>>, t: Theme, g: &'a Gfx, input: Input) -> Ui<'a> {
-        Ui { p, t, g, items: Vec::new(), y: 0.0, pinned: false, input }
+    /// A page part whose controls take their focus handles from `focus`.
+    pub fn new(t: Theme, focus: &'static Focus, cx: &'a gpui::App) -> Ui<'a> {
+        focus.drawn.borrow_mut().clear();
+        Ui { t, items: Vec::new(), ids: 0, focus, cx }
     }
 
-    fn draw(&self, f: impl FnOnce(&Painter)) {
-        if let Some(p) = self.p {
-            f(p)
-        }
+    pub fn finish(self) -> Vec<AnyElement> {
+        self.items
     }
 
-    fn push(&mut self, rect: Rect, hit: Hit) {
-        self.items.push(Item { rect, hit, pinned: self.pinned });
+    fn push(&mut self, el: impl IntoElement) {
+        self.items.push(el.into_any_element());
     }
 
-    /// Opacity of the state layer over `hit`.
-    fn state(&self, hit: Hit) -> f32 {
-        match (self.input.hover == Some(hit), self.input.press == Some(hit)) {
-            (true, true) => PRESS,
-            (true, false) => HOVER,
-            _ => 0.0,
-        }
+    fn id(&mut self, hit: Hit) -> ElementId {
+        self.ids += 1;
+        id(hit, self.ids)
     }
 
-    /// Hover and press feedback: `c` (the content colour) at low opacity.
-    fn layer(&self, r: Rect, radii: [f32; 4], hit: Hit, c: Color) {
-        let a = self.state(hit);
-        if a > 0.0 {
-            self.draw(|p| p.fill_corners(r, radii, with_alpha(c, a)));
-        }
+    fn tab(&self, id: &ElementId) -> Tab {
+        let handle =
+            self.focus.handles.borrow_mut().entry(id.clone()).or_insert_with(|| self.cx.focus_handle()).clone();
+        Tab { handle: handle.tab_index(0).tab_stop(true), focus: self.focus }
     }
 
-    /// The keyboard focus indicator.
-    fn ring(&self, r: Rect, radius: f32, hit: Hit) {
-        if self.input.focus == Some(hit) {
-            let c = self.t.secondary;
-            self.draw(|p| p.stroke(r, radius, 2.0, c));
-        }
+    pub fn space(&mut self, h: f32) {
+        self.push(div().h(px(h)).flex_shrink_0());
     }
 
     fn dim(&self, c: Color, enabled: bool) -> Color {
@@ -301,600 +468,606 @@ impl<'a> Ui<'a> {
     /// Material's small top app bar: back button, title, one action. `divider`
     /// marks content scrolled under it.
     pub fn top_bar(&mut self, title: &str, back: Option<Hit>, action: Option<(&'static str, Hit)>, divider: bool) {
-        let (t, g, y) = (self.t, self.g, self.y);
-        let mut x = 20.0;
-        if let Some(h) = back {
-            self.icon_button(Rect::new(8.0, y + 8.0, 40.0, 40.0), glyph::BACK, h, t.on_surface);
-            x = 56.0;
-        }
-        let mut right = WIDTH - 16.0;
-        if let Some((icon, h)) = action {
-            self.icon_button(Rect::new(WIDTH - 52.0, y + 8.0, 40.0, 40.0), icon, h, t.on_surface_variant);
-            right = WIDTH - 56.0;
-        }
-        self.draw(|p| {
-            p.text(title, Rect::new(x, y, right - x, 56.0), &g.f.title_large, t.on_surface, Align::Start);
-            if divider {
-                p.fill(Rect::new(0.0, y + 55.0, WIDTH, 1.0), 0.0, t.outline_variant);
-            }
-        });
-        self.y += 56.0;
+        let t = self.t;
+        let back = back.map(|h| self.icon_button(glyph::BACK, h, t.on_surface));
+        let action = action.map(|(g, h)| self.icon_button(g, h, t.on_surface_variant));
+        let bar = div()
+            .h(px(TOP_BAR_H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .pl(px(if back.is_some() { 8.0 } else { 20.0 }))
+            .pr(px(if action.is_some() { 8.0 } else { 16.0 }))
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(hsla(if divider { t.outline_variant } else { t.bg }))
+            .children(back)
+            .child(line(title.to_string(), Type::TitleLarge, t.on_surface).flex_1())
+            .children(action);
+        self.push(bar);
     }
 
-    fn icon_button(&mut self, r: Rect, icon: &str, hit: Hit, c: Color) {
-        let (g, a) = (self.g, self.state(hit));
-        self.draw(|p| {
-            if a > 0.0 {
-                p.circle(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, with_alpha(c, a));
-            }
-            p.text(icon, r, &g.f.icon, c, Align::Center);
-        });
-        self.push(r, hit);
-        self.ring(r.grow(2.0), r.w / 2.0 + 2.0, hit);
+    fn icon_button(&mut self, glyph: &'static str, hit: Hit, c: Color) -> Stateful<Div> {
+        let t = self.t;
+        let id = self.id(hit);
+        let tab = self.tab(&id);
+        let el = div()
+            .id(id)
+            .size(px(40.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .hover(move |s| s.bg(hsla(with_alpha(c, HOVER))))
+            .active(move |s| s.bg(hsla(with_alpha(c, PRESS))))
+            .child(icon(glyph, 20.0, 24.0, c));
+        control(el, hit, t.secondary, tab)
     }
 
     /// Primary tabs: equal widths, the selected one in the primary colour with an
     /// indicator under its label.
     pub fn tabs(&mut self, tabs: &[Opt]) {
-        let (t, g, y) = (self.t, self.g, self.y);
-        let w = WIDTH / tabs.len().max(1) as f32;
-        self.draw(|p| p.fill(Rect::new(0.0, y + 47.0, WIDTH, 1.0), 0.0, t.outline_variant));
-        for (k, tab) in tabs.iter().enumerate() {
-            let r = Rect::new(k as f32 * w, y, w, 48.0);
+        let t = self.t;
+        let mut row = div().h(px(TABS_H)).flex_shrink_0().flex().border_b_1().border_color(hsla(t.outline_variant));
+        for tab in tabs {
             let fg = if tab.selected { t.primary } else { t.on_surface_variant };
-            if !tab.selected {
-                self.layer(r, [0.0; 4], tab.hit, t.on_surface);
-            }
-            self.draw(|p| {
-                p.text(tab.label, r, &g.f.title_small, fg, Align::Center);
-                if tab.selected {
-                    let lw = g.text_width(tab.label, &g.f.title_small).max(24.0);
-                    let ind = Rect::new(r.x + (w - lw) / 2.0, y + 45.0, lw, 3.0);
-                    p.fill_corners(ind, [3.0, 3.0, 0.0, 0.0], t.primary);
-                }
-            });
-            if !tab.selected {
-                self.push(r, tab.hit);
-            }
-            self.ring(r.grow(-4.0), 8.0, tab.hit);
+            let label = div()
+                .relative()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(text(tab.label.to_string(), Type::TitleSmall, fg).whitespace_nowrap())
+                .when(tab.selected, |d| {
+                    d.child(div().absolute().bottom_0().left_0().right_0().h(px(3.0)).rounded_t(px(3.0)).bg(hsla(fg)))
+                });
+            let id = self.id(tab.hit);
+            let stop = self.tab(&id);
+            let cell = div()
+                .id(id)
+                .flex_1()
+                .h_full()
+                .flex()
+                .justify_center()
+                .when(!tab.selected, |d| {
+                    d.hover(move |s| s.bg(hsla(over(t.bg, t.on_surface, HOVER))))
+                        .active(move |s| s.bg(hsla(over(t.bg, t.on_surface, PRESS))))
+                })
+                .child(label);
+            row = row.child(control(cell, tab.hit, t.secondary, stop).rounded(px(8.0)));
         }
-        self.y += 48.0;
+        self.push(row);
     }
 
     /// A list subheader: a short title over the next group.
     pub fn subheader(&mut self, s: &str) {
-        let (t, g) = (self.t, self.g);
-        let y = self.y + 4.0;
-        let r = Rect::new(MARGIN + PAD, y, GROUP_W - 2.0 * PAD, 20.0);
-        self.draw(|p| p.text(s, r, &g.f.title_small, t.primary, Align::Start));
-        self.y = y + 28.0;
+        let t = self.t;
+        self.push(div().mt(px(4.0)).mb(px(8.0)).px(px(MARGIN + PAD)).child(line(
+            s.to_string(),
+            Type::TitleSmall,
+            t.primary,
+        )));
     }
 
     /// Small text at both ends of a line.
     pub fn footer(&mut self, left: &str, left_error: bool, right: &str) {
-        let (t, g, y) = (self.t, self.g, self.y);
-        let rw = g.text_width(right, &g.f.body_small) + 2.0;
-        let x = MARGIN + 8.0;
+        let t = self.t;
         let left_color = if left_error { t.error } else { t.on_surface_variant };
-        self.draw(|p| {
-            p.text(left, Rect::new(x, y, WIDTH - 2.0 * x - rw - 12.0, 20.0), &g.f.body_small, left_color, Align::Start);
-            p.text(right, Rect::new(WIDTH - x - rw, y, rw, 20.0), &g.f.body_small, t.on_surface_variant, Align::End);
-        });
-        self.y += 32.0;
+        self.push(
+            div()
+                .h(px(32.0))
+                .px(px(MARGIN + 8.0))
+                .flex()
+                .gap(px(12.0))
+                .child(line(left.to_string(), Type::BodySmall, left_color).flex_1())
+                .child(text(right.to_string(), Type::BodySmall, t.on_surface_variant).flex_shrink_0()),
+        );
     }
 
     /// A large icon in a circle, a title and centred text.
-    pub fn hero(&mut self, icon: &str, title: &str, body: &str) {
-        let (t, g) = (self.t, self.g);
-        let y = self.y + 12.0;
-        let bw = WIDTH - 40.0;
-        let bh = g.text_height(body, &g.f.body_medium, bw);
-        self.draw(|p| {
-            p.circle(WIDTH / 2.0, y + 36.0, 36.0, t.primary_container);
-            p.text(
-                icon,
-                Rect::new(WIDTH / 2.0 - 24.0, y + 12.0, 48.0, 48.0),
-                &g.f.icon_large,
-                t.on_primary_container,
-                Align::Center,
-            );
-            p.text(
-                title,
-                Rect::new(24.0, y + 84.0, WIDTH - 48.0, 32.0),
-                &g.f.headline_small,
-                t.on_surface,
-                Align::Center,
-            );
-            p.paragraph(body, (20.0, y + 120.0, bw), &g.f.body_medium, t.on_surface_variant, Align::Center);
-        });
-        self.y = y + 120.0 + bh + 20.0;
+    pub fn hero(&mut self, glyph: &'static str, title: &str, body: &str) {
+        let t = self.t;
+        self.push(
+            div()
+                .pt(px(12.0))
+                .pb(px(20.0))
+                .px(px(20.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .size(px(72.0))
+                        .rounded_full()
+                        .bg(hsla(t.primary_container))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(glyph, 32.0, 48.0, t.on_primary_container)),
+                )
+                .child(div().mt(px(12.0)).child(text(title.to_string(), Type::HeadlineSmall, t.on_surface)))
+                .child(div().mt(px(4.0)).text_center().child(text(
+                    body.to_string(),
+                    Type::BodyMedium,
+                    t.on_surface_variant,
+                ))),
+        );
     }
 
     pub fn center_button(&mut self, b: Button) {
-        let w = self.button_w(&b);
-        self.button(Rect::new((WIDTH - w) / 2.0, self.y, w, BUTTON_H), b);
-        self.y += BUTTON_H + 24.0;
+        let el = self.button(b);
+        self.push(div().flex().justify_center().mb(px(24.0)).child(el));
     }
 
     /// One centred line of small text.
     pub fn caption(&mut self, s: &str) {
-        let (t, g, y) = (self.t, self.g, self.y);
-        self.draw(|p| {
-            p.text(s, Rect::new(MARGIN, y, GROUP_W, 20.0), &g.f.body_small, t.on_surface_variant, Align::Center)
-        });
-        self.y += 28.0;
+        let t = self.t;
+        self.push(div().h(px(28.0)).flex().justify_center().child(text(
+            s.to_string(),
+            Type::BodySmall,
+            t.on_surface_variant,
+        )));
     }
 
     pub fn notice(&mut self, n: &Notice) {
-        let (t, g, y) = (self.t, self.g, self.y);
+        let t = self.t;
         let (bg, fg, kind) = match n.tone {
             Tone::Info => (t.primary_container, t.on_primary_container, Kind::Filled),
             Tone::Neutral => (t.secondary_container, t.on_secondary_container, Kind::Filled),
             Tone::Error => (t.error_container, t.on_error_container, Kind::Danger),
         };
-        let (x, w) = (MARGIN, GROUP_W);
-        let tx = x + 16.0 + 24.0 + 12.0;
-        let tw = x + w - 16.0 - tx;
-        let detail_h = n.detail.as_deref().map_or(0.0, |d| g.text_height(d, &g.f.body_medium, tw));
-        let mut h = 16.0 + 20.0 + detail_h;
-        let progress_y = y + h + 12.0;
-        if n.progress.is_some() {
-            h += 12.0 + 4.0;
-        }
-        let button_y = y + h + 12.0;
-        if n.button.is_some() {
-            h += 12.0 + BUTTON_H;
-        }
-        h += 16.0;
-        self.draw(|p| {
-            p.fill(Rect::new(x, y, w, h), 16.0, bg);
-            p.text(n.icon, Rect::new(x + 16.0, y + 14.0, 24.0, 24.0), &g.f.icon, fg, Align::Center);
-            p.text(&n.title, Rect::new(tx, y + 16.0, tw, 20.0), &g.f.title_small, fg, Align::Start);
-            if let Some(d) = &n.detail {
-                p.paragraph(d, (tx, y + 36.0, tw), &g.f.body_medium, fg, Align::Start);
-            }
-            if let Some(pct) = n.progress {
-                progress(p, Rect::new(tx, progress_y, tw, 4.0), pct, fg, with_alpha(fg, 0.24));
-            }
-        });
-        if let Some(b) = n.button {
-            let b = Button { kind, ..b };
-            let bw = self.button_w(&b);
-            self.button(Rect::new(x + w - 16.0 - bw, button_y, bw, BUTTON_H), b);
-        }
-        self.y += h + 12.0;
+        let button = n.button.map(|b| self.button(Button { kind, ..b }));
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(line(n.title.clone(), Type::TitleSmall, fg))
+            .children(n.detail.clone().map(|d| text(d, Type::BodyMedium, fg)))
+            .children(n.progress.map(|pct| progress(pct, fg, with_alpha(fg, 0.24)).mt(px(12.0))))
+            .children(button.map(|b| div().mt(px(12.0)).flex().justify_end().child(b)));
+        self.push(
+            div()
+                .mx(px(MARGIN))
+                .mb(px(12.0))
+                .p(px(16.0))
+                .rounded(px(16.0))
+                .bg(hsla(bg))
+                .flex()
+                .gap(px(12.0))
+                .child(icon(n.icon, 20.0, 24.0, fg).mt(px(-2.0)))
+                .child(body),
+        );
     }
 
     /// Rows on rounded cards: large corners at the ends of the group, small ones
     /// between rows.
     pub fn group(&mut self, rows: &[Row]) {
         let n = rows.len();
+        let mut group = div().mx(px(MARGIN)).mb(px(16.0)).flex().flex_col().gap(px(GAP));
         for (k, row) in rows.iter().enumerate() {
-            let h = self.row_height(row);
-            let r = Rect::new(MARGIN, self.y, GROUP_W, h);
             let top = if k == 0 { R_OUTER } else { R_INNER };
             let bottom = if k + 1 == n { R_OUTER } else { R_INNER };
-            let radii = [top, top, bottom, bottom];
-            let card = self.t.card;
-            self.draw(|p| p.fill_corners(r, radii, card));
-            self.row(row, r, radii);
-            self.y += h + GAP;
+            group = group.child(self.row(row, top, bottom));
         }
-        self.y += 16.0 - GAP;
+        self.push(group);
     }
 
     // ---------- rows ----------
 
-    fn trailing_w(&self, t: &Trailing) -> f32 {
-        let g = self.g;
-        match t {
-            Trailing::None => 0.0,
-            Trailing::Switch(_) => 52.0,
-            Trailing::Chevron | Trailing::Launch => 20.0,
-            Trailing::Value(s) => g.text_width(s, &g.f.label_large) + 2.0,
-            Trailing::Next(s) => g.text_width(s, &g.f.label_large) + 2.0 + 24.0,
-            Trailing::Button(b) => self.button_w(b),
-        }
-    }
-
-    /// Left edge and width of a row's text in `r`.
-    fn text_span(&self, row: &Row, r: Rect) -> (f32, f32) {
-        let x = r.x + PAD + if row.icon.is_some() { 40.0 } else { 0.0 };
-        let tw = self.trailing_w(&row.trailing);
-        (x, r.right() - PAD - x - if tw > 0.0 { tw + 12.0 } else { 0.0 })
-    }
-
-    fn head_h(&self, row: &Row, text_w: f32) -> f32 {
-        let g = self.g;
-        LINE + row.sub.as_deref().map_or(0.0, |s| g.text_height(s, &g.f.body_medium, text_w).max(SUB_LINE))
-    }
-
-    /// The gap above the control below a row's text, and its height.
-    fn below_h(&self, below: &Below) -> (f32, f32) {
-        let w = GROUP_W - 2.0 * PAD;
-        match below {
-            Below::None => (0.0, 0.0),
-            Below::Segments(_) => (12.0, BUTTON_H),
-            Below::Chips(o) => (12.0, self.chip_rects(0.0, 0.0, w, o).last().map_or(0.0, |r| r.bottom())),
-            Below::Slider(s) => (if s.size == Size::Xs { 0.0 } else { 2.0 }, s.size.handle()),
-            Below::Buttons(b) => (12.0, self.button_rects(0.0, 0.0, w, b).last().map_or(0.0, |r| r.bottom())),
-        }
-    }
-
-    fn row_height(&self, row: &Row) -> f32 {
-        let (_, text_w) = self.text_span(row, Rect::new(MARGIN, 0.0, GROUP_W, 0.0));
-        let head = self.head_h(row, text_w);
-        let (gap, below) = self.below_h(&row.below);
-        if row.sub.is_none() && below == 0.0 {
-            return ONE_LINE_ROW;
-        }
-        let bottom = match &row.below {
-            Below::Slider(s) if s.size == Size::Xs => 4.0,
-            Below::Slider(_) => 6.0,
-            _ => 14.0,
-        };
-        12.0 + head + gap + below + bottom
-    }
-
-    fn row(&mut self, row: &Row, r: Rect, radii: [f32; 4]) {
-        let (t, g) = (self.t, self.g);
-        let (tx, tw) = self.text_span(row, r);
-        let head = self.head_h(row, tw);
-        let (gap, below) = self.below_h(&row.below);
-        let one_line = row.sub.is_none() && below == 0.0;
-        let y = r.y + if one_line { 16.0 } else { 12.0 };
-        let cy = y + head / 2.0;
-        let right = r.right() - PAD;
-
-        // With a control below, only the text part responds to the row's hit.
-        let (hit_rect, hit_radii) = if below > 0.0 {
-            (Rect::new(r.x, r.y, r.w, y - r.y + head + 6.0), [radii[0], radii[1], 0.0, 0.0])
-        } else {
-            (r, radii)
-        };
+    fn row(&mut self, row: &Row, top: f32, bottom: f32) -> AnyElement {
+        let t = self.t;
+        let has_below = !matches!(row.below, Below::None);
+        let one_line = row.sub.is_none() && !has_below;
         let row_hit = row.hit.filter(|_| row.enabled);
-        if let Some(h) = row_hit {
-            self.layer(hit_rect, hit_radii, h, t.on_surface);
-        }
         let fg = self.dim(t.on_surface, row.enabled);
         let fg2 = self.dim(if row.error { t.error } else { t.on_surface_variant }, row.enabled);
         let icon_c = self.dim(t.on_surface_variant, row.enabled);
-        self.draw(|p| {
-            if let Some(icon) = row.icon {
-                p.text(icon, Rect::new(r.x + PAD, cy - 12.0, 24.0, 24.0), &g.f.icon, icon_c, Align::Center);
-            }
-            let font = if row.title { &g.f.title_medium } else { &g.f.body_large };
-            p.text(&row.headline, Rect::new(tx, y, tw, LINE), font, fg, Align::Start);
-            if let Some(sub) = &row.sub {
-                p.paragraph(sub, (tx, y + LINE, tw), &g.f.body_medium, fg2, Align::Start);
-            }
-        });
+        let group_name = SharedString::from(format!("row{}", self.ids + 1));
 
-        match &row.trailing {
-            Trailing::None => {}
-            Trailing::Switch(on) => {
-                let pressed = row_hit.is_some_and(|h| self.state(h) == PRESS);
-                let sr = Rect::new(right - 52.0, cy - 16.0, 52.0, 32.0);
-                self.draw(|p| switch(p, &t, g, sr, *on, row.enabled, pressed));
-            }
-            Trailing::Chevron | Trailing::Launch => {
-                let icon = if matches!(row.trailing, Trailing::Launch) { glyph::LAUNCH } else { glyph::CHEVRON_RIGHT };
-                self.draw(|p| {
-                    p.text(icon, Rect::new(right - 20.0, cy - 12.0, 20.0, 24.0), &g.f.icon_small, icon_c, Align::Center)
-                });
-            }
-            Trailing::Value(s) | Trailing::Next(s) => {
-                let next = matches!(row.trailing, Trailing::Next(_));
-                let end = if next { right - 24.0 } else { right };
-                let w = g.text_width(s, &g.f.label_large) + 2.0;
-                self.draw(|p| {
-                    p.text(s, Rect::new(end - w, cy - 12.0, w, 24.0), &g.f.label_large, icon_c, Align::End);
-                    if next {
-                        let chevron = Rect::new(right - 20.0, cy - 12.0, 20.0, 24.0);
-                        p.text(glyph::CHEVRON_RIGHT, chevron, &g.f.icon_small, icon_c, Align::Center);
-                    }
-                });
-            }
-            Trailing::Button(b) => {
-                let bw = self.button_w(b);
-                self.button(Rect::new(right - bw, cy - BUTTON_H / 2.0, bw, BUTTON_H), *b);
-            }
-        }
+        let trailing: Option<AnyElement> = match &row.trailing {
+            Trailing::None => None,
+            Trailing::Switch(on) => Some(switch(&t, *on, row.enabled, group_name.clone()).into_any_element()),
+            Trailing::Chevron => Some(icon(glyph::CHEVRON_RIGHT, 16.0, 20.0, icon_c).into_any_element()),
+            Trailing::Launch => Some(icon(glyph::LAUNCH, 16.0, 20.0, icon_c).into_any_element()),
+            Trailing::Value(s) => Some(text(s.clone(), Type::LabelLarge, icon_c).flex_shrink_0().into_any_element()),
+            Trailing::Next(s) => Some(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(text(s.clone(), Type::LabelLarge, icon_c))
+                    .child(icon(glyph::CHEVRON_RIGHT, 16.0, 20.0, icon_c))
+                    .into_any_element(),
+            ),
+            Trailing::Button(b) => Some(self.button(*b).into_any_element()),
+        };
+        let words = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(line(row.headline.clone(), if row.title { Type::TitleMedium } else { Type::BodyLarge }, fg))
+            .children(row.sub.clone().map(|s| text(s, Type::BodyMedium, fg2)));
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(PAD - 2.0))
+            .children(row.icon.map(|g| icon(g, 20.0, 24.0, icon_c).mr(px(4.0))))
+            .child(words)
+            .children(trailing);
 
-        let (bx, by, bw) = (r.x + PAD, y + head + gap, r.w - 2.0 * PAD);
-        match &row.below {
-            Below::None => {}
-            Below::Segments(o) => self.segments(Rect::new(bx, by, bw, BUTTON_H), o),
-            Below::Chips(o) => self.chips(bx, by, bw, o),
-            Below::Slider(s) => self.slider(Rect::new(bx, by, bw, s.size.handle()), *s),
-            Below::Buttons(b) => {
-                for (b, br) in b.iter().zip(self.button_rects(bx, by, bw, b)) {
-                    self.button(br, *b);
+        let (gap, bottom_pad) = match &row.below {
+            Below::None => (0.0, 14.0),
+            Below::Slider(s) if s.size == Size::Xs => (0.0, 4.0),
+            Below::Slider(_) => (2.0, 6.0),
+            _ => (12.0, 14.0),
+        };
+        let below: Option<AnyElement> = match &row.below {
+            Below::None => None,
+            Below::Segments(o) => Some(self.segments(o).into_any_element()),
+            Below::Chips(o) => Some(self.chips(o).into_any_element()),
+            Below::Slider(s) => {
+                let id = self.id(Hit::Slider { mon: s.mon, setting: s.setting });
+                let tab = self.tab(&id);
+                Some(slider(&t, *s, id, tab).into_any_element())
+            }
+            Below::Buttons(b) => Some(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(b.iter().map(|b| self.button(*b)).collect::<Vec<_>>())
+                    .into_any_element(),
+            ),
+        };
+
+        let card = div().w_full().bg(hsla(t.card)).rounded_t(px(top)).rounded_b(px(bottom)).overflow_hidden();
+        let layer = move |r: f32| (hsla(over(t.card, t.on_surface, HOVER)), hsla(over(t.card, t.on_surface, PRESS)), r);
+        if one_line {
+            let inner = div().h(px(56.0)).flex().items_center().child(head.w_full());
+            return match row_hit {
+                Some(h) => {
+                    let (hover, press, _) = layer(0.0);
+                    let id = self.id(h);
+                    let tab = self.tab(&id);
+                    let el = div()
+                        .id(id)
+                        .group(group_name)
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(press))
+                        .rounded_t(px(top))
+                        .rounded_b(px(bottom))
+                        .child(inner);
+                    card.child(control(el, h, t.secondary, tab).rounded_t(px(top)).rounded_b(px(bottom)))
+                        .into_any_element()
                 }
+                None => card.child(inner.border_2().border_color(gpui::transparent_black())).into_any_element(),
+            };
+        }
+        // With a control below, only the text part responds to the row's hit.
+        let top_part = div().pt(px(10.0)).pb(px(if has_below { gap } else { bottom_pad - 2.0 })).child(head);
+        let top_part = match row_hit {
+            Some(h) => {
+                let (hover, press, _) = layer(0.0);
+                let radius_b = if has_below { 0.0 } else { bottom };
+                let id = self.id(h);
+                let tab = self.tab(&id);
+                let el = div()
+                    .id(id)
+                    .group(group_name)
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(press))
+                    .child(top_part);
+                control(el, h, t.secondary, tab).rounded_t(px(top)).rounded_b(px(radius_b)).into_any_element()
             }
-        }
-
-        // Pushed last, so the controls inside the row get their clicks first.
-        if let Some(h) = row_hit {
-            self.push(hit_rect, h);
-            self.ring(hit_rect.grow(-2.0), 10.0, h);
-        }
+            None => top_part.border_2().border_color(gpui::transparent_black()).into_any_element(),
+        };
+        card.child(top_part).children(below.map(|b| div().px(px(PAD)).pb(px(bottom_pad)).child(b))).into_any_element()
     }
 
     // ---------- controls ----------
 
-    /// A segmented button. Segments share the width equally when the labels fit,
-    /// otherwise by label length; the check mark is left out when there is no room.
-    fn segments(&mut self, r: Rect, opts: &[Opt]) {
-        let (t, g) = (self.t, self.g);
-        let n = opts.len().max(1);
-        let pad = 24.0;
-        let labels: Vec<f32> = opts.iter().map(|o| g.text_width(o.label, &g.f.label_large) + 2.0).collect();
-        let equal = r.w / n as f32;
-        let widths: Vec<f32> = if labels.iter().all(|l| l + pad + CHECK_W <= equal) {
-            vec![equal; n]
-        } else {
-            let with_check: Vec<f32> = labels.iter().map(|l| l + pad + CHECK_W).collect();
-            let need = if with_check.iter().sum::<f32>() <= r.w {
-                with_check
-            } else {
-                labels.iter().map(|l| l + pad).collect()
-            };
-            let extra = (r.w - need.iter().sum::<f32>()) / n as f32;
-            need.iter().map(|w| w + extra).collect()
-        };
-        let radius = r.h / 2.0;
-        let mut x = r.x;
+    /// A segmented button. Segments grow from their labels' widths.
+    fn segments(&mut self, opts: &[Opt]) -> Div {
+        let t = self.t;
+        // GPUI clips to rectangles, so the end segments round their own corners.
+        let r = BUTTON_H / 2.0 - 1.0;
+        let n = opts.len();
+        let mut row = div().h(px(BUTTON_H)).flex().rounded_full().border_1().border_color(hsla(t.outline));
         for (k, o) in opts.iter().enumerate() {
-            let w = widths[k];
-            let sr = Rect::new(x, r.y, w, r.h);
-            let radii = match (k == 0, k + 1 == opts.len()) {
-                (true, true) => [radius; 4],
-                (true, false) => [radius, 0.0, 0.0, radius],
-                (false, true) => [0.0, radius, radius, 0.0],
-                (false, false) => [0.0; 4],
-            };
             let fg = match (o.selected, o.enabled) {
                 (true, true) => t.on_secondary_container,
                 (false, true) => t.on_surface,
                 _ => with_alpha(t.on_surface, DIM),
             };
-            if o.selected {
-                let fill = if o.enabled { t.secondary_container } else { with_alpha(t.on_surface, DIM_FILL) };
-                self.draw(|p| p.fill_corners(sr, radii, fill));
-            } else if o.enabled {
-                self.layer(sr, radii, o.hit, t.on_surface);
+            let content = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .when(o.selected, |d| d.child(icon(glyph::CHECK, 16.0, 18.0, fg)))
+                .child(line(o.label.to_string(), Type::LabelLarge, fg));
+            let id = self.id(o.hit);
+            let seg = div()
+                .id(id.clone())
+                .flex_grow(1.0)
+                .min_w_0()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(k == 0, |d| d.rounded_l(px(r)))
+                .when(k + 1 == n, |d| d.rounded_r(px(r)))
+                .when(o.selected, |d| {
+                    d.bg(hsla(if o.enabled { t.secondary_container } else { with_alpha(t.on_surface, DIM_FILL) }))
+                })
+                .when(!o.selected && o.enabled, |d| {
+                    d.hover(move |s| s.bg(hsla(over(t.card, t.on_surface, HOVER))))
+                        .active(move |s| s.bg(hsla(over(t.card, t.on_surface, PRESS))))
+                })
+                .child(content);
+            if k > 0 {
+                row = row.child(div().w(px(1.0)).h_full().flex_shrink_0().bg(hsla(t.outline)));
             }
-            let check = o.selected && labels[k] + pad + CHECK_W <= w;
-            let content = labels[k] + if check { CHECK_W } else { 0.0 };
-            let cx = sr.x + (w - content) / 2.0;
-            self.draw(|p| {
-                if check {
-                    let icon = Rect::new(cx, r.y + (r.h - 18.0) / 2.0, 18.0, 18.0);
-                    p.text(glyph::CHECK, icon, &g.f.icon_small, fg, Align::Center);
-                }
-                let lx = cx + if check { CHECK_W } else { 0.0 };
-                p.text(o.label, Rect::new(lx, r.y, labels[k].min(w - 8.0), r.h), &g.f.label_large, fg, Align::Start);
-                if k > 0 {
-                    p.fill(Rect::new(x - 0.5, r.y, 1.0, r.h), 0.0, t.outline);
-                }
-            });
-            if o.enabled && !o.selected {
-                self.push(sr, o.hit);
-            }
-            self.ring(sr.grow(-3.0), 8.0, o.hit);
-            x += w;
+            row =
+                row.child(if o.enabled && !o.selected { control(seg, o.hit, t.secondary, self.tab(&id)) } else { seg });
         }
-        self.draw(|p| p.stroke(r, radius, 1.0, t.outline));
-    }
-
-    fn chip_w(&self, o: &Opt) -> f32 {
-        let lw = self.g.text_width(o.label, &self.g.f.label_large) + 2.0;
-        lw + if o.selected { 8.0 + CHECK_W + 16.0 } else { 32.0 }
-    }
-
-    /// Chips from left to right, wrapping onto more rows.
-    fn chip_rects(&self, x: f32, y: f32, w: f32, opts: &[Opt]) -> Vec<Rect> {
-        let (mut cx, mut cy) = (x, y);
-        let mut out = Vec::with_capacity(opts.len());
-        for o in opts {
-            let cw = self.chip_w(o).min(w);
-            if cx > x && cx + cw > x + w {
-                cx = x;
-                cy += CHIP_H + 8.0;
-            }
-            out.push(Rect::new(cx, cy, cw, CHIP_H));
-            cx += cw + 8.0;
-        }
-        out
+        row
     }
 
     /// Filter chips for a single choice: the selected one filled, with a check mark.
-    fn chips(&mut self, x: f32, y: f32, w: f32, opts: &[Opt]) {
-        let (t, g) = (self.t, self.g);
-        for (o, r) in opts.iter().zip(self.chip_rects(x, y, w, opts)) {
-            if o.selected {
+    fn chips(&mut self, opts: &[Opt]) -> Div {
+        let t = self.t;
+        let mut set = div().flex().flex_wrap().gap(px(8.0));
+        for o in opts {
+            let id = self.id(o.hit);
+            let chip = div().id(id.clone()).h(px(CHIP_H)).flex().items_center().rounded(px(8.0));
+            let chip = if o.selected {
                 let fill = if o.enabled { t.secondary_container } else { with_alpha(t.on_surface, DIM_FILL) };
                 let fg = if o.enabled { t.on_secondary_container } else { with_alpha(t.on_surface, DIM) };
-                self.draw(|p| {
-                    p.fill(r, 8.0, fill);
-                    p.text(
-                        glyph::CHECK,
-                        Rect::new(r.x + 8.0, r.y + 7.0, 18.0, 18.0),
-                        &g.f.icon_small,
-                        fg,
-                        Align::Center,
-                    );
-                    let label = Rect::new(r.x + 8.0 + CHECK_W, r.y, r.w - 8.0 - CHECK_W - 14.0, r.h);
-                    p.text(o.label, label, &g.f.label_large, fg, Align::Start);
-                });
+                chip.pl(px(8.0))
+                    .pr(px(16.0))
+                    .gap(px(8.0))
+                    .bg(hsla(fill))
+                    .child(icon(glyph::CHECK, 16.0, 18.0, fg))
+                    .child(text(o.label.to_string(), Type::LabelLarge, fg))
             } else {
-                let line = if o.enabled { t.outline_variant } else { with_alpha(t.on_surface, DIM_FILL) };
+                let line_c = if o.enabled { t.outline_variant } else { with_alpha(t.on_surface, DIM_FILL) };
                 let fg = self.dim(t.on_surface_variant, o.enabled);
-                self.draw(|p| p.stroke(r, 8.0, 1.0, line));
+                let chip = chip.px(px(16.0)).border_1().border_color(hsla(line_c)).child(text(
+                    o.label.to_string(),
+                    Type::LabelLarge,
+                    fg,
+                ));
                 if o.enabled {
-                    self.layer(r, [8.0; 4], o.hit, t.on_surface_variant);
-                    self.push(r, o.hit);
+                    outlined_control(
+                        chip.hover(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, HOVER))))
+                            .active(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, PRESS)))),
+                        o.hit,
+                        t.secondary,
+                        self.tab(&id),
+                    )
+                } else {
+                    chip
                 }
-                self.draw(|p| p.text(o.label, r, &g.f.label_large, fg, Align::Center));
-            }
-            self.ring(r.grow(2.0), 10.0, o.hit);
+            };
+            set = set.child(chip);
         }
-    }
-
-    fn button_w(&self, b: &Button) -> f32 {
-        self.g.text_width(b.label, &self.g.f.label_large) + 2.0 + 32.0
-    }
-
-    fn button_rects(&self, x: f32, y: f32, w: f32, buttons: &[Button]) -> Vec<Rect> {
-        let (mut bx, mut by) = (x, y);
-        let mut out = Vec::with_capacity(buttons.len());
-        for b in buttons {
-            let bw = self.button_w(b).min(w);
-            if bx > x && bx + bw > x + w {
-                bx = x;
-                by += BUTTON_H + 8.0;
-            }
-            out.push(Rect::new(bx, by, bw, BUTTON_H));
-            bx += bw + 8.0;
-        }
-        out
+        set
     }
 
     /// Filled, tonal, outlined or error-coloured button.
-    fn button(&mut self, r: Rect, b: Button) {
-        let (t, g) = (self.t, self.g);
-        let (bg, fg, line) = match b.kind {
+    fn button(&mut self, b: Button) -> Stateful<Div> {
+        let t = self.t;
+        let (bg, fg, outline) = match b.kind {
             Kind::Filled => (Some(t.primary), t.on_primary, None),
             Kind::Tonal => (Some(t.secondary_container), t.on_secondary_container, None),
             Kind::Outlined => (None, t.primary, Some(t.outline)),
             Kind::Danger => (Some(t.error), t.on_error, None),
         };
-        let (bg, fg, line) = if b.enabled {
-            (bg, fg, line)
+        let (bg, fg, outline) = if b.enabled {
+            (bg, fg, outline)
         } else {
             let fill = with_alpha(t.on_surface, DIM_FILL);
-            (bg.map(|_| fill), with_alpha(t.on_surface, DIM), line.map(|_| fill))
+            (bg.map(|_| fill), with_alpha(t.on_surface, DIM), outline.map(|_| fill))
         };
-        let radius = r.h / 2.0;
-        self.draw(|p| {
-            if let Some(bg) = bg {
-                p.fill(r, radius, bg);
-            }
-            if let Some(line) = line {
-                p.stroke(r, radius, 1.0, line);
-            }
-        });
-        if b.enabled {
-            self.layer(r, [radius; 4], b.hit, fg);
-            self.push(r, b.hit);
+        let id = self.id(b.hit);
+        let el = div()
+            .id(id.clone())
+            .h(px(BUTTON_H))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .when_some(bg, |d, bg| d.bg(hsla(bg)))
+            .when_some(outline, |d, c| d.border_1().border_color(hsla(c)))
+            .child(text(b.label.to_string(), Type::LabelLarge, fg).whitespace_nowrap());
+        if !b.enabled {
+            return el;
         }
-        self.draw(|p| p.text(b.label, r, &g.f.label_large, fg, Align::Center));
-        self.ring(r.grow(2.0), radius + 2.0, b.hit);
+        let base = bg.unwrap_or(t.card);
+        let el =
+            el.hover(move |s| s.bg(hsla(over(base, fg, HOVER)))).active(move |s| s.bg(hsla(over(base, fg, PRESS))));
+        let tab = self.tab(&id);
+        match outline {
+            Some(_) => outlined_control(el, b.hit, t.secondary, tab),
+            None => control(el, b.hit, t.secondary, tab).px(px(14.0)),
+        }
     }
+}
 
-    /// Material 3's slider: a thick track split by a narrow handle, a stop dot at
-    /// the end, and optionally an icon inside the track.
-    fn slider(&mut self, r: Rect, s: Slider) {
-        const HANDLE_W: f32 = 4.0;
-        const INNER: f32 = 2.0;
-        const SPACE: f32 = 6.0;
-        let (t, g) = (self.t, self.g);
-        let (th, ro) = (s.size.track(), s.size.radius());
-        let cy = r.y + r.h / 2.0;
-        let track = |x0: f32, x1: f32| Rect::new(x0, cy - th / 2.0, x1 - x0, th);
-        let (active, inactive, handle) = if s.enabled {
-            (t.primary, t.secondary_container, t.primary)
+/// An on/off switch, 52 × 32: outlined with a small handle when off, filled with a
+/// large handle and a check mark when on. The handle grows while its row is pressed.
+fn switch(t: &Theme, on: bool, enabled: bool, group: SharedString) -> Div {
+    let track = div().w(px(52.0)).h(px(32.0)).flex_shrink_0().rounded_full().flex().items_center();
+    if on {
+        let handle_c = if enabled { t.on_primary } else { t.card };
+        let check_c = if enabled { t.on_primary_container } else { with_alpha(t.on_surface, DIM) };
+        track
+            .bg(hsla(if enabled { t.primary } else { with_alpha(t.on_surface, DIM_FILL) }))
+            .justify_end()
+            .pr(px(4.0))
+            .child(
+                div()
+                    .id("switch-handle")
+                    .size(px(24.0))
+                    .rounded_full()
+                    .bg(hsla(handle_c))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group_active(group, |s| s.size(px(28.0)).mr(px(-2.0)))
+                    .child(icon(glyph::CHECK, 12.0, 16.0, check_c)),
+            )
+    } else {
+        let (bg, line_c, handle) = if enabled {
+            (t.surface_highest, t.outline, t.outline)
         } else {
-            (with_alpha(t.on_surface, DIM), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
+            (with_alpha(t.surface_highest, DIM_FILL), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
         };
-        let (lo, hi) = s.range;
-        let frac = s.value.map(|v| ((v - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0));
-        let hx = frac.map(|f| r.x + HANDLE_W / 2.0 + f * (r.w - HANDLE_W));
-        let dragging = self.input.drag == Some(s.hit);
-        self.draw(|p| {
-            let Some(hx) = hx else {
-                p.fill(track(r.x, r.right()), ro, inactive);
-                return;
-            };
+        track.bg(hsla(bg)).border_2().border_color(hsla(line_c)).pl(px(6.0)).child(
+            div()
+                .id("switch-handle")
+                .size(px(16.0))
+                .rounded_full()
+                .bg(hsla(handle))
+                .group_active(group, |s| s.size(px(28.0)).ml(px(-6.0))),
+        )
+    }
+}
+
+/// Material 3's linear progress indicator: the done part, a gap, the rest and a
+/// stop dot.
+pub fn progress(pct: u8, active: Color, track: Color) -> Div {
+    let f = pct.min(100) as f32 / 100.0;
+    div()
+        .h(px(4.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .when(f > 0.0, |d| d.child(div().h_full().flex_basis(gpui::relative(f)).rounded_full().bg(hsla(active))))
+        .when(f < 1.0, |d| {
+            d.child(
+                div()
+                    .h_full()
+                    .flex_1()
+                    .when(f > 0.0, |d| d.ml(px(4.0)))
+                    .rounded_full()
+                    .bg(hsla(track))
+                    .flex()
+                    .justify_end()
+                    .child(div().size(px(4.0)).rounded_full().bg(hsla(active))),
+            )
+        })
+}
+
+/// Material 3's slider: a thick track split by a narrow handle, a stop dot at
+/// the end, and optionally an icon inside the track. Drag it, click it, roll the
+/// wheel over it, or focus it and use the arrow keys.
+fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
+    const HANDLE_W: f32 = 4.0;
+    const INNER: f32 = 2.0;
+    const SPACE: f32 = 6.0;
+    const RING_W: f32 = 14.0;
+    let (w, h) = (SLIDER_W, s.size.handle());
+    let (th, ro) = (s.size.track(), s.size.radius());
+    let ty = (h - th) / 2.0;
+    let (active, inactive, handle) = if s.enabled {
+        (t.primary, t.secondary_container, t.primary)
+    } else {
+        (with_alpha(t.on_surface, DIM), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
+    };
+    let (lo, hi) = s.range;
+    let frac = s.value.map(|v| ((v - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0));
+    let dragging = flyout::dragging() == Some((s.mon, s.setting));
+    let mut el = div().id(id).relative().w(px(w)).h(px(h)).flex_shrink_0();
+    let track = |x0: f32, x1: f32| div().absolute().top(px(ty)).left(px(x0)).w(px((x1 - x0).max(0.0))).h(px(th));
+    match frac.map(|f| HANDLE_W / 2.0 + f * (w - HANDLE_W)) {
+        None => el = el.child(track(0.0, w).rounded(px(ro)).bg(hsla(inactive))),
+        Some(hx) => {
             let a_end = hx - HANDLE_W / 2.0 - SPACE;
             let i_start = hx + HANDLE_W / 2.0 + SPACE;
-            if a_end > r.x {
-                p.fill_corners(track(r.x, a_end), [ro, INNER, INNER, ro], active);
+            if a_end > 0.0 {
+                el = el
+                    .child(track(0.0, a_end).rounded_l(px(ro)).rounded_r(px(INNER.min(a_end / 2.0))).bg(hsla(active)));
             }
-            if i_start < r.right() {
-                p.fill_corners(track(i_start, r.right()), [INNER, ro, ro, INNER], inactive);
-                if r.right() - i_start > th * 1.5 {
-                    p.circle(r.right() - th / 2.0, cy, 2.0, active);
+            if i_start < w {
+                el = el.child(track(i_start, w).rounded_l(px(INNER)).rounded_r(px(ro)).bg(hsla(inactive)));
+                if w - i_start > th * 1.5 {
+                    el = el.child(
+                        div()
+                            .absolute()
+                            .left(px(w - th / 2.0 - 2.0))
+                            .top(px(h / 2.0 - 2.0))
+                            .size(px(4.0))
+                            .rounded_full()
+                            .bg(hsla(active)),
+                    );
                 }
             }
+            // The handle takes the keyboard focus, so the ring goes around it. Its keys
+            // reach the slider's handler below.
             let hw = if dragging { 2.0 } else { HANDLE_W };
-            p.fill(Rect::new(hx - hw / 2.0, cy - r.h / 2.0, hw, r.h), hw / 2.0, handle);
-            if let Some(icon) = s.icon {
+            let mut knob = div()
+                .id("handle")
+                .absolute()
+                .left(px(hx - RING_W / 2.0))
+                .top(px(-3.0))
+                .w(px(RING_W))
+                .h(px(h + 6.0))
+                .flex()
+                .justify_center()
+                .items_center()
+                .rounded(px(RING_W / 2.0))
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .child(div().w(px(hw)).h(px(h)).rounded(px(hw / 2.0)).bg(hsla(handle)));
+            if s.enabled {
+                let ring = t.secondary;
+                knob = tab.apply(knob).focus_visible(move |st| st.border_color(hsla(ring)));
+            }
+            el = el.child(knob);
+            if let Some(g) = s.icon {
                 let room = 24.0 + 16.0;
                 let (on_active, on_inactive) = if s.enabled {
                     (t.on_primary, t.on_secondary_container)
                 } else {
                     (with_alpha(t.card, 0.9), with_alpha(t.on_surface, DIM))
                 };
-                if a_end - r.x >= room {
-                    p.text(icon, Rect::new(r.x + 8.0, cy - 12.0, 24.0, 24.0), &g.f.icon, on_active, Align::Center);
-                } else if r.right() - i_start >= room + th {
-                    p.text(
-                        icon,
-                        Rect::new(i_start + 8.0, cy - 12.0, 24.0, 24.0),
-                        &g.f.icon,
-                        on_inactive,
-                        Align::Center,
-                    );
+                let at = |x: f32, c: Color| icon(g, 20.0, 24.0, c).absolute().left(px(x)).top(px(h / 2.0 - 12.0));
+                if a_end >= room {
+                    el = el.child(at(8.0, on_active));
+                } else if w - i_start >= room + th {
+                    el = el.child(at(i_start + 8.0, on_inactive));
                 }
             }
-        });
-        if s.enabled {
-            self.push(r, s.hit);
-        }
-        if let Some(hx) = hx {
-            self.ring(Rect::new(hx - 7.0, r.y - 3.0, 14.0, r.h + 6.0), 7.0, s.hit);
         }
     }
-}
-
-/// An on/off switch, 52 × 32: outlined with a small handle when off, filled with a
-/// large handle and a check mark when on.
-fn switch(p: &Painter, t: &Theme, g: &Gfx, r: Rect, on: bool, enabled: bool, pressed: bool) {
-    let cy = r.y + r.h / 2.0;
-    let radius = r.h / 2.0;
-    if on {
-        p.fill(r, radius, if enabled { t.primary } else { with_alpha(t.on_surface, DIM_FILL) });
-        let cx = r.right() - radius;
-        let d = if pressed { 28.0 } else { 24.0 };
-        p.circle(cx, cy, d / 2.0, if enabled { t.on_primary } else { t.card });
-        let icon = if enabled { t.on_primary_container } else { with_alpha(t.on_surface, DIM) };
-        p.text(glyph::CHECK, Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0), &g.f.icon_tiny, icon, Align::Center);
-    } else {
-        let (track, line, handle) = if enabled {
-            (t.surface_highest, t.outline, t.outline)
-        } else {
-            (with_alpha(t.surface_highest, DIM_FILL), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
+    if !s.enabled {
+        return el;
+    }
+    let (mon, setting) = (s.mon, s.setting);
+    el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+        cx.stop_propagation();
+        window.prevent_default();
+        flyout::start_drag(mon, setting, slider_value(ev.position.x.as_f32(), setting.range()));
+    })
+    .on_scroll(move |ev, _, cx| {
+        cx.stop_propagation();
+        let notches = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32() / 40.0,
         };
-        p.fill(r, radius, track);
-        p.stroke(r, radius, 2.0, line);
-        let d = if pressed { 28.0 } else { 16.0 };
-        p.circle(r.x + radius, cy, d / 2.0, handle);
-    }
-}
-
-/// Material 3's linear progress indicator: the done part, a gap, the rest and a
-/// stop dot.
-fn progress(p: &Painter, r: Rect, pct: u8, active: Color, track: Color) {
-    let done = r.w * (pct.min(100) as f32 / 100.0);
-    let cy = r.y + r.h / 2.0;
-    if done > 0.0 {
-        p.fill(Rect::new(r.x, r.y, done, r.h), r.h / 2.0, active);
-    }
-    let rest = if done > 0.0 { done + 4.0 } else { 0.0 };
-    if rest < r.w {
-        p.fill(Rect::new(r.x + rest, r.y, r.w - rest, r.h), r.h / 2.0, track);
-        p.circle(r.right() - r.h / 2.0, cy, r.h / 2.0, active);
-    }
+        flyout::wheel(mon, setting, notches);
+    })
+    .on_key_down(move |ev, _, cx| {
+        if flyout::slider_key(mon, setting, ev.keystroke.key.as_str()) {
+            cx.stop_propagation();
+        }
+    })
 }

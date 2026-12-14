@@ -6,7 +6,7 @@ members = ["crates/levels", "crates/core", "crates/cli", "crates/tray"]
 version = "0.5.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.97"
+rust-version = "1.100"
 
 [workspace.dependencies]
 tizen-core = { path = "crates/core" }
@@ -20,8 +20,11 @@ thiserror = "2.0.21"
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 windows = "0.101.0"
-windows-numerics = "0.101.0"
 material-colors = "0.5.0"
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
+futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
+raw-window-handle = "0.6.2"
 
 [profile.release]
 opt-level = "z"
