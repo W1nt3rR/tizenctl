@@ -5,6 +5,9 @@ name: Build
 # the portable exes, a portable zip and checksums, with build provenance. Its notes
 # start with the version's section of CHANGELOG.md.
 #
+# The tests, the lints and the release build are separate jobs, because they share no
+# build output: side by side they take as long as the slowest one.
+#
 # Actions are pinned to commits (the tag is in the comment); Dependabot bumps them.
 
 on:
@@ -26,11 +29,45 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs the test programs here, and it makes the cache much smaller.
+  # Failed tests still say which line they failed on.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: test
+            run: cargo test --workspace --locked
+          - name: lint
+            run: cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run
+        run: ${{ matrix.run }}
+
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
       whats_new: ${{ steps.whats_new.outputs.text }}
@@ -42,7 +79,7 @@ jobs:
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
           rustc --version
 
@@ -87,15 +124,6 @@ jobs:
           }
           "text<<END_OF_WHATS_NEW`n$text`nEND_OF_WHATS_NEW" >> $env:GITHUB_OUTPUT
           $text
-
-      - name: Format
-        run: cargo fmt --all -- --check
-
-      - name: Test
-        run: cargo test --workspace --locked
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build release
         run: cargo build --workspace --release --locked
@@ -148,7 +176,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
