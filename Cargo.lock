@@ -4772,7 +4772,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tizen-core"
-version = "0.7.0-beta.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "native-tls",
@@ -4787,11 +4787,11 @@ dependencies = [
 
 [[package]]
 name = "tizen-levels"
-version = "0.7.0-beta.1"
+version = "0.7.0"
 
 [[package]]
 name = "tizenctl"
-version = "0.7.0-beta.1"
+version = "0.7.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "tizenctl-tray"
-version = "0.7.0-beta.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "futures",
