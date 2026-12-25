@@ -519,7 +519,8 @@ pull request, and attaches the binaries to the run.
 
 <br>
 
-1. Set `version` under `[workspace.package]` in `Cargo.toml`, and commit.
+1. Set `version` under `[workspace.package]` in `Cargo.toml`, say what's new under a
+   `## 1.2.3` heading in [CHANGELOG.md](CHANGELOG.md), and commit.
 2. Tag the commit and push the tag:
 
    ```text
@@ -527,7 +528,8 @@ pull request, and attaches the binaries to the run.
    git push origin v1.2.3
    ```
 
-The workflow checks that the tag matches the version in `Cargo.toml`. It then builds the
+The workflow checks that the tag matches the version in `Cargo.toml`, and that the changelog
+has a section for it, which opens the release notes. It then builds the
 installer, the portable exes and zip, and the checksums. A separate job, the only one that
 can write to the repository, checks the files against the checksums, records signed build
 provenance for each, and publishes them as a GitHub release.

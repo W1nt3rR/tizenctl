@@ -2,7 +2,8 @@ name: Build
 
 # Every push and pull request: test and build (binaries attached to the run).
 # Pushing a tag like v0.1.0: also publish a GitHub release with the installer,
-# the portable exes, a portable zip and checksums, with build provenance.
+# the portable exes, a portable zip and checksums, with build provenance. Its notes
+# start with the version's section of CHANGELOG.md.
 #
 # Actions are pinned to commits (the tag is in the comment); Dependabot bumps them.
 
@@ -32,6 +33,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       version: ${{ steps.version.outputs.version }}
+      whats_new: ${{ steps.whats_new.outputs.text }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,6 +69,24 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
           "Building $v"
+          "crate_version=$crateVersion" >> $env:GITHUB_OUTPUT
+
+      - name: What's new
+        # Every build checks this, so a missing section shows up before the tag.
+        id: whats_new
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.crate_version }}
+        run: |
+          $log = (Get-Content CHANGELOG.md -Raw) -replace "`r"
+          $section = [regex]::Match($log, '(?ms)^## ' + [regex]::Escape($env:VERSION) + '\n(.*?)(?=^## |\z)')
+          $text = $section.Groups[1].Value.Trim()
+          if (-not $text) {
+            Write-Error "CHANGELOG.md has nothing under '## $env:VERSION'. Say what's new in this version first."
+            exit 1
+          }
+          "text<<END_OF_WHATS_NEW`n$text`nEND_OF_WHATS_NEW" >> $env:GITHUB_OUTPUT
+          $text
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -172,9 +192,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
+          WHATS_NEW: ${{ needs.build.outputs.whats_new }}
         run: |
           $v = $env:VERSION
           @"
+          ## What's new
+
+          $env:WHATS_NEW
+
           ## Downloads
 
           | File | What it is |

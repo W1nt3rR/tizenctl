@@ -54,6 +54,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 | [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input, vcp… [mon.rs](crates/cli/src/mon.rs) puts Samsung and DDC/CI monitors and laptop screens behind one type. |
 | [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: a Win32 app (tray icon, hotkeys, power events) whose panel and indicator are [GPUI](https://gpui.rs) windows. |
 | [installer/tizenctl.iss](installer/tizenctl.iss) | Inno Setup installer script. |
+| [CHANGELOG.md](CHANGELOG.md) | What's new in each version; the source of the release notes. |
 | [.github/workflows/build.yml](.github/workflows/build.yml) | Windows test/build, and the release on `v*` tags. |
 | [.github/workflows/verify.yml](.github/workflows/verify.yml) | Anneal proof check (Linux) when `crates/levels` changes. |
 
@@ -247,7 +248,12 @@ x86-64 Linux only). The spec is [Spec.lean](crates/levels/verify/Spec.lean), the
 ## Releases
 
 - The version lives only in `[workspace.package]` in [Cargo.toml](Cargo.toml).
-- Bump it, commit, then push a `vX.Y.Z` tag.
+- Bump it, add its section to [CHANGELOG.md](CHANGELOG.md), commit, then push a `vX.Y.Z` tag.
+- **What's new:** `build.yml` puts the version's `## X.Y.Z` section of the changelog at the
+  top of the release notes, and fails any build whose version has none. Write it for the
+  people who use tizenctl: what they can now do or what was fixed, not how. Keep each
+  bullet on one line, because GitHub shows line breaks in release notes as they are. A final
+  release covers everything since the last final one, so repeat what its betas added.
 - `build.yml` refuses a tag that doesn't match the version. It builds the installer, the
   portable exes, a zip and checksums. Its `release` job checks them, attests their build
   provenance and publishes the GitHub release.

@@ -1,0 +1,94 @@
+# Changelog
+
+What's new in each version, for the people who use tizenctl. The release workflow copies a
+version's section into its GitHub release notes.
+
+<!--
+Each version needs a "## X.Y.Z" heading that matches Cargo.toml exactly, or CI fails.
+Keep each bullet on one line: GitHub shows a line break in release notes as a new line.
+Use full URLs, because relative links don't work in release notes.
+-->
+
+## 0.7.0
+
+- **Ordinary monitors too:** monitors that answer DDC/CI now show up by themselves next to the Samsung ones, in the tray panel and on the command line. You get whatever the monitor offers: brightness, contrast, colour gains, colour presets, display modes, input, volume and power.
+- **Laptop screens:** a laptop's own screen shows up while it is in use, and you can set its brightness.
+- **Everything moves together:** sync, the hotkeys and the schedule work across all of them. Each monitor keeps its own scale (0–50 on Samsung, usually 0–100 on others), and tizenctl converts between them.
+- **Rename or hide** one of these monitors or the laptop screen with a `[[ddc]]` entry in the config file.
+- **New command:** `tizenctl vcp` reads a DDC/CI code, or writes one that tizenctl knows.
+
+## 0.7.0-beta.1
+
+- **Ordinary monitors too:** monitors that answer DDC/CI now show up by themselves next to the Samsung ones, in the tray panel and on the command line. You get whatever the monitor offers: brightness, contrast, colour gains, colour presets, display modes, input, volume and power.
+- **Everything moves together:** sync, the hotkeys and the schedule work across all of them. Each monitor keeps its own scale (0–50 on Samsung, usually 0–100 on others), and tizenctl converts between them.
+- **Rename or hide** one of these monitors with a `[[ddc]]` entry in the config file.
+- **New command:** `tizenctl vcp` reads a DDC/CI code, or writes one that tizenctl knows.
+
+## 0.6.0
+
+- **New drawing engine:** the tray panel and the hotkey indicator are now drawn with [GPUI](https://gpui.rs). They look much the same, and the graphics card is only used while one of them is showing and for a short while after.
+- **Better keyboard use:** Tab scrolls the control it reaches into view, and the slider you are on has a ring around its handle.
+- **Checkable downloads:** every release file now has signed proof that it was built from this repository. Check one with `gh attestation verify <file> --repo W1nt3rR/tizenctl`.
+
+## 0.5.0
+
+Fixes from a full review of the code:
+
+- **Standby:** a monitor in standby is shown as off. Sync, the hotkeys and the schedule leave it alone until it is on again.
+- **Power:** turning a monitor on from two places at once no longer turns it straight back off.
+- **Brightness steps** after changing the picture mode or input start from the new mode's brightness, not the old one's.
+- **Schedule:** a very large sunrise or sunset offset in the config file can no longer crash the tray app.
+- **Setup** only offers to pair a monitor again when it needs it.
+- **Panel:** it adjusts when the display's scaling changes.
+
+## 0.4.2
+
+- **Fixed:** with fades turned on, the schedule's status showed the previous brightness instead of the one coming next.
+
+## 0.4.1
+
+- Libraries updated to their latest versions. Nothing changes in how tizenctl works.
+
+## 0.4.0
+
+- **New look:** the tray panel follows Material 3 design, takes its colours from your Windows accent colour, and matches light or dark mode. The hotkey indicator matches it, and the right-click menu follows dark mode.
+- **A page for each monitor:** click a monitor's name for its picture settings, modes and input, and power.
+- **Keyboard:** move between the controls with Tab.
+- **Long pages** scroll when they are taller than the screen.
+
+## 0.3.0
+
+- **Everything is in the panel:** picture settings, modes, input and power for each monitor, plus new Settings and About pages. The right-click menu is down to Open, Settings, About and Exit.
+- **Release channels:** choose stable, or beta to get new versions early. Switch in Settings or with `tizenctl update --channel`.
+
+## 0.2.2
+
+- The panel shows which version you are running.
+
+## 0.2.1
+
+- **Check for updates now** shows its result in the panel. Windows can hide the notification, which made it look as if nothing had happened.
+
+## 0.2.0
+
+- **Updates itself:** the tray app checks GitHub for a new version, tells you, and installs it with **Update and restart**. Every download is checked against the published checksums. On the command line, use `tizenctl update`.
+- **Fixed:** extremely large brightness steps could wrap around and set the wrong brightness. The arithmetic behind the steps is now formally verified.
+
+Versions 0.1.0 and 0.1.1 can't update themselves, so download a newer version by hand.
+
+## 0.1.1
+
+- **Config file:** the tray app never overwrites a file it couldn't read, and changes made by the tray app and the command line at the same time are both kept.
+- **Waking up:** the monitors only turn on when you wake the PC, not when Windows wakes by itself for maintenance.
+- **Power:** a power command is never sent twice after a network error, which could undo it.
+- **Pairing:** while a monitor waits for you to press Allow, other commands say it is busy instead of getting in the way.
+- **Schedule:** a change that didn't reach the monitor is tried again.
+
+## 0.1.0
+
+The first release: real backlight control for Samsung Tizen smart monitors, such as the Odyssey G70D, from Windows.
+
+- **Tray app:** a brightness slider for each monitor, global hotkeys with an on-screen indicator, and the monitor's other picture settings.
+- **Schedule:** brightness by time of day, or by sunrise and sunset.
+- **Follows your PC:** the monitors can turn off and on with it.
+- **Command-line tool:** `tizenctl` does the same from scripts, AutoHotkey, Stream Deck and the like.
