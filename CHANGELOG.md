@@ -9,6 +9,10 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.7
+
+- **Pick the app's colour:** Settings has a new Appearance section. Keep following the Windows accent colour, choose one of eight presets, or set any hue with a slider. The hotkey indicator takes the same colour.
+
 ## 0.8.0-beta.6
 
 Fixes for DDC/CI monitors:
