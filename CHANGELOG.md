@@ -9,6 +9,22 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.7.1
+
+Fixes from a full review of the code, mostly for DDC/CI monitors and laptop screens:
+
+- **After sleep or a resolution change:** the tray app picks up its connection to DDC/CI monitors again, instead of leaving them offline.
+- **Quiet monitors stay listed:** a DDC/CI monitor that stops answering is shown as offline and keeps its name, instead of disappearing from the panel. Opening the panel or pressing Refresh looks for new ones too.
+- **Missing controls:** a monitor whose list of controls couldn't be read at first gets them once it can be, and its brightness works in the meantime.
+- **Samsung monitors are left alone** when you plug in another screen or open the laptop's lid. Before, that could cancel turning one on, or resume a paused schedule.
+- **Schedule:** a monitor with a 0–100 scale gets the right brightness from the start.
+- **Laptop screens** with only a few brightness levels no longer flicker between two of them while you drag the slider.
+- **Start with Windows** stays off after an update if you turned it off.
+- **Update channel:** switching it while a check is running checks the new channel right away.
+- **Command line:** `setup` stops with an error when its input ends, instead of asking forever. `vcp` no longer reports a failure when a monitor goes quiet because you switched its input or turned it off. `color-tone 6500` now means 6500 K.
+- **Changed name:** the display mode `StandardHigh` is now `StandardLow`, because it is the low power one.
+- Libraries updated to their latest versions.
+
 ## 0.7.0
 
 - **Ordinary monitors too:** monitors that answer DDC/CI now show up by themselves next to the Samsung ones, in the tray panel and on the command line. You get whatever the monitor offers: brightness, contrast, colour gains, colour presets, display modes, input, volume and power.
