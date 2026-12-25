@@ -9,6 +9,15 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.6
+
+Fixes for DDC/CI monitors:
+
+- **Brightness after switching off and on:** many monitors forget a brightness set over DDC/CI and come back with the one from their own menu. The tray app now sets yours again once it notices that the monitor is back.
+- **Ignored changes:** when a monitor doesn't take another colour preset or display mode, the app says so instead of just jumping back. Its own sRGB or HDR setting often locks them; on an AOC, set Picture → Color Space to Panel Native in the monitor's menu.
+- **Display modes:** AOC's own modes have their names, such as FPS, RTS and Racing. Those of other makers are numbered ("Mode 11") instead of "0x0B".
+- **Log:** it now has what each DDC/CI monitor says it supports, which helps when something doesn't work.
+
 ## 0.8.0-beta.5
 
 - **Animations:** the tray panel now moves the way Material Design does. Switches slide, buttons ripple and tighten their corners when pressed, the line under the tabs glides, and pages slide in and out.
