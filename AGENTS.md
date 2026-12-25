@@ -110,15 +110,17 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `pages.rs`: the pages. Main has a slider per monitor; a monitor's row opens its page
   (Picture, Mode and input, Power); there are also Settings and About.
 - `ui.rs`: Material 3 widgets as GPUI elements (top bar, tabs, grouped list `Row`s with
-  switches, sliders, segmented buttons, chips and buttons, `Notice` cards), the type
-  scale and the icon glyphs. A `Ui` collects a page's elements; GPUI lays them out and
-  handles hover, press and keyboard focus.
+  switches, sliders, segmented buttons, chips, colour swatches and buttons, `Notice`
+  cards), the type scale and the icon glyphs. A `Ui` collects a page's elements; GPUI lays
+  them out and handles hover, press and keyboard focus.
 - `motion.rs`: Material 3 motion: the springs, `Surface` (what is behind a control: fill,
   outline, hover layer, ripple, squarer corners while pressed), the tabs' `Indicator`, and
   `on_change` for a new page or word.
 - `osd.rs`: the hotkey indicator (a GPUI window that never takes focus).
-- `theme.rs`: Material 3 colour roles generated from the Windows accent colour
-  (`material-colors`, tonal spot scheme), and dark mode for the right-click menu.
+- `theme.rs`: Material 3 colour roles generated from the Windows accent colour or the
+  user's own hue (`general.hue`; `material-colors`, tonal spot scheme), and dark mode for
+  the right-click menu. The scheme only takes the hue from a colour, so a hue is all there
+  is to pick.
 - `icon.rs`: the tray icon, drawn in code.
 - `hotkeys.rs`, `log.rs`: hotkey parsing and the log (`%APPDATA%\tizenctl\tray.log`).
 

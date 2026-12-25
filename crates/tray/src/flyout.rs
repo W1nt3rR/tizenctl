@@ -90,11 +90,22 @@ pub enum Section {
     Power,
 }
 
+/// What a slider sets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Knob {
+    /// A monitor's setting.
+    Level { mon: usize, setting: Setting },
+    /// The app's own colour.
+    Hue,
+}
+
+/// The hues to pick from, in degrees.
+pub const HUES: tizen_core::settings::Range = (0, 359);
+
 /// A slider being dragged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drag {
-    pub mon: usize,
-    pub setting: Setting,
+    pub knob: Knob,
     /// Where its handle is, 0 to 1 along the track. It follows the pointer smoothly,
     /// also between two values.
     pub at: f32,
@@ -111,7 +122,7 @@ const WHEEL_REST: Duration = Duration::from_millis(400);
 /// What a control does when clicked.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
-    Slider { mon: usize, setting: Setting },
+    Slider(Knob),
     Page(Page),
     Back,
     Section(Section),
@@ -432,13 +443,13 @@ impl Flyout {
         }
         self.hidden_at.set(Some(Instant::now()));
         self.reveal.set(false);
-        let dragged = self.drag.take().is_some();
+        let dragged = self.drag.take();
         self.page.set(Page::Main);
         self.draw_page(Page::Main);
         if let Some(app) = app() {
             app.updater.dismiss();
-            if dragged {
-                app.drag_ended();
+            if let Some(d) = dragged {
+                app.drag_ended(d.knob);
             }
         }
         send(Cmd::Hide);
@@ -451,7 +462,19 @@ impl Flyout {
         }
     }
 
-    /// The page, the theme or the screen changed. The page is measured as it is
+    /// The colours changed, the window's border among them.
+    pub fn recolour(&self) {
+        if self.visible.get() {
+            later(|app| {
+                if let Some(hwnd) = app.flyout.hwnd() {
+                    frame(hwnd, &app.theme.get());
+                }
+            });
+        }
+        self.invalidate();
+    }
+
+    /// The page or the screen changed. The page is measured as it is
     /// drawn, and the window follows its height.
     pub fn relayout(&self) {
         self.invalidate();
@@ -516,7 +539,7 @@ impl Flyout {
 
     fn activate(&self, app: &App, h: Hit) {
         match h {
-            Hit::Slider { .. } => {}
+            Hit::Slider(_) => {}
             Hit::Page(page) => self.go(page),
             Hit::Back => self.back(),
             Hit::Section(s) => {
@@ -550,10 +573,20 @@ impl Flyout {
     }
 
     /// Moves one slider by `delta` (with linking, like dragging it).
-    fn nudge(app: &App, mon: usize, setting: Setting, delta: i64) {
-        let cur = app.mons.borrow().get(mon).and_then(|m| m.values.get(&setting).copied());
+    fn nudge(app: &App, knob: Knob, delta: i64) {
+        let cur = match knob {
+            Knob::Level { mon, setting } => app.mons.borrow().get(mon).and_then(|m| m.values.get(&setting).copied()),
+            Knob::Hue => Some(app.hue().into()),
+        };
         if let Some(c) = cur {
-            app.set_value(mon, setting, c.saturating_add(delta));
+            Flyout::set(app, knob, c.saturating_add(delta));
+        }
+    }
+
+    fn set(app: &App, knob: Knob, v: i64) {
+        match knob {
+            Knob::Level { mon, setting } => app.set_value(mon, setting, v),
+            Knob::Hue => app.set_hue(Some(v.clamp(HUES.0, HUES.1) as u16)),
         }
     }
 
@@ -810,12 +843,12 @@ pub fn dragging() -> Option<Drag> {
 /// The mouse went down on a slider at `x`. `handle`: where its handle is. Picked up by
 /// the handle, the slider moves with the pointer from where it is; pressed anywhere
 /// else, it goes to the pointer.
-pub fn start_drag(mon: usize, setting: Setting, x: f32, handle: Option<f32>) {
+pub fn start_drag(knob: Knob, x: f32, handle: Option<f32>) {
     let Some(app) = app() else { return };
     let pos = slider_pos(x);
     let near = handle.filter(|h| ((pos - h) * ui::SLIDER_W).abs() <= 10.0);
     let (at, grab) = near.map_or((pos.clamp(0.0, 1.0), 0.0), |h| (h, pos - h));
-    let drag = Drag { mon, setting, at, grab, moved: false };
+    let drag = Drag { knob, at, grab, moved: false };
     app.flyout.drag.set(Some(drag));
     if near.is_none() {
         drag_value(drag);
@@ -833,20 +866,24 @@ fn drag_to(x: f32, window: &mut Window) {
 }
 
 fn drag_value(d: Drag) {
-    let v = ui::slider_value(d.at, range_of(d.mon, d.setting));
-    later(move |app| app.set_value(d.mon, d.setting, v));
+    let v = ui::slider_value(d.at, range_of(d.knob));
+    later(move |app| match d.knob {
+        Knob::Level { mon, setting } => app.set_value(mon, setting, v),
+        // Saved once it is let go.
+        Knob::Hue => app.show_hue(v as u16),
+    });
 }
 
 fn end_drag() {
-    if app().is_some_and(|a| a.flyout.drag.take().is_some()) {
-        later(|app| app.drag_ended());
+    if let Some(d) = app().and_then(|a| a.flyout.drag.take()) {
+        later(move |app| app.drag_ended(d.knob));
     }
 }
 
 /// Wheel notches over a slider: one step per notch, of the same share of every range.
 /// False if they are for the page: one that doesn't fit scrolls, and only the
 /// brightness sliders of the main page take the wheel then.
-pub fn wheel(mon: usize, setting: Setting, lines: f32) -> bool {
+pub fn wheel(knob: Knob, lines: f32) -> bool {
     let Some(app) = app() else { return false };
     let f = &app.flyout;
     let scrolling = f.scrolled_at.get().is_some_and(|t| t.elapsed() < WHEEL_REST);
@@ -855,8 +892,8 @@ pub fn wheel(mon: usize, setting: Setting, lines: f32) -> bool {
     }
     let notches = f.notches(lines);
     if notches != 0 {
-        let step = tizen_core::settings::scale_step(notches, setting.range(), range_of(mon, setting));
-        later(move |app| Flyout::nudge(app, mon, setting, step));
+        let step = step_on(knob, notches);
+        later(move |app| Flyout::nudge(app, knob, step));
     }
     true
 }
@@ -875,24 +912,38 @@ fn lines_per_notch() -> f32 {
     lines.clamp(1, 100) as f32
 }
 
-/// The range of a setting on monitor `mon`.
-fn range_of(mon: usize, setting: Setting) -> tizen_core::settings::Range {
-    app().and_then(|a| a.mons.borrow().get(mon).map(|m| m.range(setting))).unwrap_or(setting.range())
+/// The values a slider goes over: for a setting, the monitor's own.
+fn range_of(knob: Knob) -> tizen_core::settings::Range {
+    match knob {
+        Knob::Level { mon, setting } => {
+            app().and_then(|a| a.mons.borrow().get(mon).map(|m| m.range(setting))).unwrap_or(setting.range())
+        }
+        Knob::Hue => HUES,
+    }
 }
 
-/// Keys on a focused slider. True if the key was used. Arrows move one unit of the
-/// monitor's own scale; Page Up and Down the configured step, scaled to it.
-pub fn slider_key(mon: usize, setting: Setting, key: &str) -> bool {
+/// A step on the settings' usual scale (Samsung's), in a slider's own units.
+fn step_on(knob: Knob, step: i64) -> i64 {
+    let usual = match knob {
+        Knob::Level { setting, .. } => setting.range(),
+        Knob::Hue => Setting::Backlight.range(),
+    };
+    tizen_core::settings::scale_step(step, usual, range_of(knob))
+}
+
+/// Keys on a focused slider. True if the key was used. Arrows move one unit of its own
+/// scale; Page Up and Down the configured step, scaled to it.
+pub fn slider_key(knob: Knob, key: &str) -> bool {
     let step = app().map(|a| a.cfg.borrow().general.step.saturating_abs().max(1)).unwrap_or(1);
-    let (lo, hi) = range_of(mon, setting);
-    let step = tizen_core::settings::scale_step(step, setting.range(), (lo, hi));
+    let step = step_on(knob, step);
+    let (lo, hi) = range_of(knob);
     let f: Box<dyn FnOnce(&'static App)> = match key {
-        "up" | "right" => Box::new(move |a| Flyout::nudge(a, mon, setting, 1)),
-        "down" | "left" => Box::new(move |a| Flyout::nudge(a, mon, setting, -1)),
-        "pageup" => Box::new(move |a| Flyout::nudge(a, mon, setting, step)),
-        "pagedown" => Box::new(move |a| Flyout::nudge(a, mon, setting, -step)),
-        "home" => Box::new(move |a| a.set_value(mon, setting, lo)),
-        "end" => Box::new(move |a| a.set_value(mon, setting, hi)),
+        "up" | "right" => Box::new(move |a| Flyout::nudge(a, knob, 1)),
+        "down" | "left" => Box::new(move |a| Flyout::nudge(a, knob, -1)),
+        "pageup" => Box::new(move |a| Flyout::nudge(a, knob, step)),
+        "pagedown" => Box::new(move |a| Flyout::nudge(a, knob, -step)),
+        "home" => Box::new(move |a| Flyout::set(a, knob, lo)),
+        "end" => Box::new(move |a| Flyout::set(a, knob, hi)),
         _ => return false,
     };
     send(Cmd::Call(f));

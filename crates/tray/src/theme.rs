@@ -1,11 +1,12 @@
 //! Colours: a Material 3 colour scheme ("tonal spot", the Material You default)
-//! generated from the Windows accent colour, light or dark to match the Windows
-//! app mode.
+//! generated from the Windows accent colour, or from a hue the user picked. Light or
+//! dark to match the Windows app mode.
 
 use std::sync::OnceLock;
 
 use material_colors::color::Rgb;
 use material_colors::dynamic_color::{DynamicScheme, Variant};
+use material_colors::hct::Hct;
 use windows::core::{w, HSTRING, PCSTR};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD};
@@ -22,6 +23,8 @@ pub type Color = gpui::Rgba;
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    /// The hue it is made from, 0 to 359.
+    pub hue: u16,
     /// Taskbar is dark (decides the tray icon colour).
     pub taskbar_dark: bool,
     pub bg: Color,
@@ -88,8 +91,26 @@ fn accent() -> Option<u32> {
     (size >= 32).then(|| u32::from_be_bytes([0, buf[12], buf[13], buf[14]]))
 }
 
+/// A colour of this hue to make a scheme from. The scheme only takes the hue from it.
+fn seed_of(hue: u16) -> u32 {
+    let c = Rgb::from(Hct::from(hue.into(), 48.0, 50.0));
+    u32::from_be_bytes([0, c.red, c.green, c.blue])
+}
+
+/// The primary colour that a hue gives, for showing the hues to pick from.
+pub fn tint(hue: u16, dark: bool) -> Color {
+    // Worked out once: a page shows a lot of them, in every frame.
+    static TINTS: [OnceLock<Vec<Color>>; 2] = [const { OnceLock::new() }; 2];
+    let all = TINTS[dark as usize].get_or_init(|| {
+        let tone = if dark { 80.0 } else { 40.0 };
+        (0..360).map(|h| color(Hct::from(h.into(), 36.0, tone).into())).collect()
+    });
+    all[hue as usize % 360]
+}
+
 impl Theme {
-    pub fn current() -> Theme {
+    /// `hue`: the user's own, instead of the Windows accent colour's.
+    pub fn current(hue: Option<u16>) -> Theme {
         let mut dark = read_dword(PERSONALIZE, "AppsUseLightTheme").map(|v| v == 0).unwrap_or(false);
         let taskbar_dark = read_dword(PERSONALIZE, "SystemUsesLightTheme").map(|v| v == 0).unwrap_or(true);
         let mut seed = accent().unwrap_or(FALLBACK_SEED);
@@ -102,7 +123,7 @@ impl Theme {
                 seed = v;
             }
         }
-        Theme::from_seed(seed, dark, taskbar_dark)
+        Theme::from_seed(hue.map_or(seed, seed_of), dark, taskbar_dark)
     }
 
     pub fn from_seed(seed: u32, dark: bool, taskbar_dark: bool) -> Theme {
@@ -115,6 +136,7 @@ impl Theme {
         };
         Theme {
             dark,
+            hue: s.source_color_hct.get_hue().round() as u16 % 360,
             taskbar_dark,
             bg: color(bg),
             card: color(card),
@@ -194,6 +216,20 @@ mod tests {
                 assert!(contrast(t.on_primary, t.primary) >= 4.5, "{seed:06X} dark={dark}");
                 assert!(contrast(t.on_secondary_container, t.secondary_container) >= 4.5);
                 assert!(contrast(t.on_error_container, t.error_container) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hue_gives_the_colour_shown_for_it() {
+        for hue in (0..360).step_by(5) {
+            for dark in [false, true] {
+                let t = Theme::from_seed(seed_of(hue), dark, true);
+                let off = (t.hue as i32 - hue as i32).rem_euclid(360);
+                assert!(off <= 2 || off >= 358, "{hue} became {}", t.hue);
+                let (a, b) = (t.primary, tint(hue, dark));
+                let far = (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs());
+                assert!(far < 0.03, "{hue} dark={dark}: {a:?} {b:?}");
             }
         }
     }

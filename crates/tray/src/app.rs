@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::flyout::{Flyout, Page};
+use crate::flyout::{Flyout, Knob, Page};
 use crate::osd::Osd;
 use crate::theme::Theme;
 use crate::updater::{self, Updater};
@@ -343,6 +343,9 @@ pub enum Action {
     ResumeSchedule,
     Follow(FollowPower),
     Autostart,
+    /// Take the Windows accent colour, or keep a hue of one's own.
+    ToggleAccent,
+    Hue(u16),
     Setup,
     OpenConfig,
     OpenLog,
@@ -445,7 +448,7 @@ fn config_mtime() -> Option<SystemTime> {
 
 impl App {
     pub fn init(hwnd: HWND, cfg: Config, cfg_error: Option<String>) -> &'static App {
-        let theme = Theme::current();
+        let theme = Theme::current(cfg.general.hue);
         let app: &'static App = Box::leak(Box::new(App {
             hwnd,
             cfg: RefCell::new(cfg),
@@ -535,6 +538,7 @@ impl App {
             }
         }
         self.register_hotkeys(&cfg);
+        self.retheme();
         self.runner.borrow_mut().reset();
         self.flyout.clamp_page(self.mons.borrow().len());
         self.update_tooltip();
@@ -599,6 +603,32 @@ impl App {
         }
     }
 
+    // ---------- colours ----------
+
+    /// Windows' colours or the user's own may have changed.
+    fn retheme(&self) {
+        self.theme.set(Theme::current(self.cfg.borrow().general.hue));
+        self.flyout.recolour();
+    }
+
+    /// The hue in use: the user's own, or that of the Windows accent colour.
+    pub fn hue(&self) -> u16 {
+        self.cfg.borrow().general.hue.unwrap_or(self.theme.get().hue)
+    }
+
+    /// Sets the user's own hue, or none to take the Windows accent colour.
+    pub fn set_hue(&self, hue: Option<u16>) {
+        self.update_config(|c| c.general.hue = hue);
+        self.retheme();
+    }
+
+    /// Shows a hue while its slider is dragged. [`App::drag_ended`] saves it.
+    pub fn show_hue(&self, hue: u16) {
+        if self.cfg.borrow_mut().general.hue.replace(hue) != Some(hue) {
+            self.retheme();
+        }
+    }
+
     // ---------- tray icon ----------
 
     fn nid(&self) -> NOTIFYICONDATAW {
@@ -633,7 +663,7 @@ impl App {
     }
 
     fn update_icon(&self) {
-        let theme = Theme::current();
+        let theme = Theme::current(self.cfg.borrow().general.hue);
         self.theme.set(theme);
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
         let dim = self.all_dim();
@@ -854,14 +884,17 @@ impl App {
 
     /// Whether the user is moving monitor `i`'s slider for `s`, or one synced with it.
     fn dragged(&self, i: usize, s: Setting) -> bool {
-        self.flyout.drag().is_some_and(|d| {
-            d.setting == s && (d.mon == i || (s == Setting::Backlight && self.cfg.borrow().general.link))
-        })
+        let Some(Knob::Level { mon, setting }) = self.flyout.drag().map(|d| d.knob) else { return false };
+        setting == s && (mon == i || (s == Setting::Backlight && self.cfg.borrow().general.link))
     }
 
     /// A slider was let go: show what the monitors made of it (a laptop screen may only
     /// have some of the levels, and a monitor can refuse a change).
-    pub fn drag_ended(&self) {
+    pub fn drag_ended(&self, knob: Knob) {
+        if knob == Knob::Hue {
+            let hue = self.cfg.borrow().general.hue;
+            return self.set_hue(hue);
+        }
         for m in self.mons.borrow_mut().iter_mut() {
             m.values.extend(m.held.drain());
         }
@@ -1706,6 +1739,12 @@ impl App {
                     self.job(i, Job::RefreshFull);
                 }
             }
+            Action::ToggleAccent => {
+                // The hue stays as it is until another one is picked.
+                let own = self.cfg.borrow().general.hue.is_some();
+                self.set_hue((!own).then(|| self.hue()));
+            }
+            Action::Hue(hue) => self.set_hue(Some(hue)),
             Action::Update => {
                 self.updater.start(self);
                 self.show_panel();
@@ -2052,7 +2091,7 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SETTINGCHANGE => {
             // Light/dark mode or the accent colour may have changed.
             app.update_icon();
-            app.flyout.relayout();
+            app.flyout.recolour();
             LRESULT(0)
         }
         WM_DESTROY => {

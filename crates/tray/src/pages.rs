@@ -5,8 +5,9 @@ use tizen_core::probe::display_choice;
 use tizen_core::{autostart, update, Channel, Choice, FollowPower, Setting};
 
 use crate::app::{Action, App, Doing, Kind as MonKind, MonState, LOCKED};
-use crate::flyout::{self, Flyout, Hit, Page, Section};
-use crate::ui::{glyph, Below, Button, Kind, Link, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
+use crate::flyout::{self, Flyout, Hit, Knob, Page, Section, HUES};
+use crate::theme::tint;
+use crate::ui::{glyph, Below, Button, Kind, Link, Notice, Opt, Row, Size, Slider, Swatch, Tone, Trailing, Ui};
 use crate::updater;
 use crate::worker::{Field, POWER};
 
@@ -20,6 +21,18 @@ const COLOUR: [Setting; 6] = [
     Setting::RedBlack,
     Setting::GreenBlack,
     Setting::BlueBlack,
+];
+
+/// The app colours to pick from, besides the Windows accent colour and any other hue.
+const COLOURS: [(&str, u16); 8] = [
+    ("Red", 25),
+    ("Orange", 55),
+    ("Yellow", 95),
+    ("Green", 145),
+    ("Teal", 190),
+    ("Blue", 255),
+    ("Purple", 300),
+    ("Pink", 350),
 ];
 
 /// The pinned part: the top bar, and a monitor page's tabs.
@@ -125,7 +138,7 @@ fn brightness_row(i: usize, m: &MonState, link: bool) -> Row<'static> {
     let row = if page { row.hit(Hit::Page(Page::Monitor(i))) } else { row };
     let state = |s: &str| if page { Trailing::Next(s.into()) } else { Trailing::Value(s.into()) };
     // One lost request mustn't take the slider away from under the pointer.
-    let dragged = flyout::dragging().is_some_and(|d| d.mon == i);
+    let dragged = flyout::dragging().is_some_and(|d| matches!(d.knob, Knob::Level { mon, .. } if mon == i));
     if !m.usable() && !dragged {
         let turn_on = || Trailing::Button(Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))));
         return if let Some(doing) = m.doing() {
@@ -148,8 +161,7 @@ fn brightness_row(i: usize, m: &MonState, link: bool) -> Row<'static> {
         value,
         range: m.range(Setting::Backlight),
         enabled: value.is_some(),
-        mon: i,
-        setting: Setting::Backlight,
+        knob: Knob::Level { mon: i, setting: Setting::Backlight },
         size: Size::M,
         synced: link,
         icon: Some(glyph::SUN),
@@ -251,8 +263,7 @@ fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
         value: v,
         range: m.range(s),
         enabled: v.is_some(),
-        mon: i,
-        setting: s,
+        knob: Knob::Level { mon: i, setting: s },
         size: Size::Xs,
         synced: false,
         icon: None,
@@ -459,6 +470,32 @@ fn settings_page(app: &App, ui: &mut Ui) {
         });
     }
     ui.group(&rows);
+
+    ui.subheader("Appearance");
+    let (own, hue) = (cfg.general.hue, app.hue());
+    let name = match own {
+        None => "From Windows",
+        Some(h) => COLOURS.iter().find(|c| c.1 == h).map_or("Custom", |c| c.0),
+    };
+    let dark = ui.t.dark;
+    let swatches =
+        COLOURS.map(|(_, h)| Swatch { color: tint(h, dark), selected: own == Some(h), hit: Hit::Act(Action::Hue(h)) });
+    let slider = Slider {
+        value: Some(hue.into()),
+        range: HUES,
+        enabled: true,
+        knob: Knob::Hue,
+        size: Size::Xs,
+        synced: false,
+        icon: None,
+    };
+    ui.group(&[
+        Row::new("Use the Windows accent colour")
+            .trailing(Trailing::Switch(own.is_none()))
+            .hit(Hit::Act(Action::ToggleAccent)),
+        Row::new("Colour").trailing(Trailing::Value(name.into())).below(Below::Swatches(swatches.to_vec())),
+        Row::new("Hue").trailing(Trailing::Value(format!("{hue}°"))).below(Below::Slider(slider)),
+    ]);
 
     ui.subheader("Power");
     let follow = cfg.general.follow_power;

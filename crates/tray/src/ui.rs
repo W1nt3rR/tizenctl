@@ -13,14 +13,13 @@ use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, AnimationExt, AnyElement, Bounds, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton,
-    Pixels, ScrollDelta, SharedString, SpringPlayback, Stateful,
+    canvas, div, linear_color_stop, linear_gradient, px, AnimationExt, AnyElement, Bounds, Div, ElementId, FocusHandle,
+    FontWeight, Hsla, MouseButton, Pixels, ScrollDelta, SharedString, SpringPlayback, Stateful,
 };
-use tizen_core::Setting;
 
-use crate::flyout::{self, Hit};
+use crate::flyout::{self, Drag, Hit, Knob};
 use crate::motion::{self, mix, mix_color, on_change, Indicator, Surface};
-use crate::theme::{Color, Theme};
+use crate::theme::{tint, Color, Theme};
 
 /// Glyphs from Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10),
 /// standing in for their Material Symbols counterparts.
@@ -62,6 +61,9 @@ const DIM: f32 = 0.38;
 const DIM_FILL: f32 = 0.12;
 const BUTTON_H: f32 = 40.0;
 const CHIP_H: f32 = 32.0;
+/// A colour sample, and the room for it with its focus ring.
+const SWATCH: f32 = 28.0;
+const SWATCH_BOX: f32 = 36.0;
 /// Heights of the pinned top bar and of a monitor page's tabs.
 pub const TOP_BAR_H: f32 = 56.0;
 pub const TABS_H: f32 = 48.0;
@@ -273,6 +275,14 @@ impl<'s> Opt<'s> {
     }
 }
 
+/// One colour of a set to pick from.
+#[derive(Clone, Copy)]
+pub struct Swatch {
+    pub color: Color,
+    pub selected: bool,
+    pub hit: Hit,
+}
+
 /// Material 3 slider sizes: track and handle heights, outer track radius.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Size {
@@ -307,13 +317,22 @@ pub struct Slider {
     pub value: Option<i64>,
     pub range: (i64, i64),
     pub enabled: bool,
-    pub mon: usize,
-    pub setting: Setting,
+    pub knob: Knob,
     pub size: Size,
     /// Moves along with any other slider of the same setting.
     pub synced: bool,
     /// Drawn inside the track (medium size).
     pub icon: Option<&'static str>,
+}
+
+impl Slider {
+    /// It moves with this drag: its own, or that of a slider it is synced with.
+    fn follows(&self, d: &Drag) -> bool {
+        match (d.knob, self.knob) {
+            (Knob::Level { setting: dragged, .. }, Knob::Level { setting, .. }) if self.synced => dragged == setting,
+            (dragged, own) => dragged == own,
+        }
+    }
 }
 
 /// A text button in a line of small text.
@@ -351,6 +370,7 @@ pub enum Below<'s> {
     None,
     Segments(Vec<Opt<'s>>),
     Chips(Vec<Opt<'s>>),
+    Swatches(Vec<Swatch>),
     Slider(Slider),
     Buttons(Vec<Button<'s>>),
 }
@@ -791,8 +811,9 @@ impl<'a> Ui<'a> {
             Below::None => None,
             Below::Segments(o) => Some(self.segments(o).into_any_element()),
             Below::Chips(o) => Some(self.chips(o).into_any_element()),
+            Below::Swatches(s) => Some(self.swatches(s).into_any_element()),
             Below::Slider(s) => {
-                let id = self.id(Hit::Slider { mon: s.mon, setting: s.setting });
+                let id = self.id(Hit::Slider(s.knob));
                 let tab = self.tab(&id);
                 Some(slider(&t, *s, id, tab).into_any_element())
             }
@@ -922,6 +943,38 @@ impl<'a> Ui<'a> {
         set
     }
 
+    /// Round colour samples, spread over the row. The selected one has a check mark.
+    fn swatches(&mut self, set: &[Swatch]) -> Div {
+        let t = self.t;
+        let mut row = div().flex().justify_between();
+        for s in set {
+            let id = self.id(s.hit);
+            let mut surface = Surface::new(&id, 0.0, round(SWATCH / 2.0)).fill(s.color);
+            if !s.selected {
+                surface = surface.layer(t.on_primary).morph();
+            }
+            let mark = div().with_spring("mark", motion::to(motion::FAST, s.selected), move |d, on| {
+                d.opacity(on.0.clamp(0.0, 1.0)).child(icon(glyph::CHECK, 16.0, 20.0, t.on_primary))
+            });
+            let sample = div().relative().size(px(SWATCH)).flex().items_center().justify_center();
+            let el = div()
+                .id(id.clone())
+                .size(px(SWATCH_BOX))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .child(sample.child(surface).child(mark));
+            row = row.child(if s.selected {
+                el.border_2().border_color(gpui::transparent_black())
+            } else {
+                control(el, s.hit, t.secondary, self.tab(&id))
+            });
+        }
+        row
+    }
+
     /// Filled, tonal, outlined or error-coloured button.
     fn button(&mut self, b: Button) -> Stateful<Div> {
         let t = self.t;
@@ -1042,9 +1095,9 @@ pub fn progress(pct: u8, h: f32, active: Color, track: Color) -> impl IntoElemen
 fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
     let t = *t;
     // While it is dragged, the handle is where the pointer is; synced ones move along.
-    let drag = flyout::dragging().filter(|d| d.setting == s.setting && (d.mon == s.mon || s.synced));
+    let drag = flyout::dragging().filter(|d| s.follows(d));
     let frac = s.value.map(|v| drag.map_or(value_pos(v, s.range), |d| d.at));
-    let dragging = drag.is_some_and(|d| d.mon == s.mon);
+    let dragging = drag.is_some_and(|d| d.knob == s.knob);
     let focus = tab.handle.clone();
     let el = div().id(id).relative().w(px(SLIDER_W)).h(px(s.size.handle())).flex_shrink_0();
     let el = match frac {
@@ -1064,21 +1117,21 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
     if !s.enabled {
         return el;
     }
-    let (mon, setting) = (s.mon, s.setting);
+    let knob = s.knob;
     el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
         cx.stop_propagation();
         window.prevent_default();
         // The arrow keys go on from here.
         window.focus(&focus, cx);
-        flyout::start_drag(mon, setting, ev.position.x.as_f32(), frac);
+        flyout::start_drag(knob, ev.position.x.as_f32(), frac);
     })
     .on_scroll(move |ev, _, cx| {
-        if flyout::wheel(mon, setting, lines(ev.delta)) {
+        if flyout::wheel(knob, lines(ev.delta)) {
             cx.stop_propagation();
         }
     })
     .on_key_down(move |ev, _, cx| {
-        if flyout::slider_key(mon, setting, ev.keystroke.key.as_str()) {
+        if flyout::slider_key(knob, ev.keystroke.key.as_str()) {
             cx.stop_propagation();
         }
     })
@@ -1088,6 +1141,32 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
 fn slider_track(s: &Slider, x0: f32, x1: f32) -> Div {
     let (h, th) = (s.size.handle(), s.size.track());
     div().absolute().top(px((h - th) / 2.0)).left(px(x0)).w(px((x1 - x0).max(0.0))).h(px(th))
+}
+
+/// The part of a hue slider's track from `x0` to `x1`, each place in the colour it
+/// stands for. `left` and `right`: the radii of its ends.
+fn hue_track(t: &Theme, s: &Slider, x0: f32, x1: f32, left: f32, right: f32) -> Div {
+    // GPUI's gradients go from one colour to one other, so it is a row of them.
+    let n = ((x1 - x0) / 12.0).ceil().max(1.0) as usize;
+    let x = |k: usize| (x1 - x0) * k as f32 / n as f32;
+    let color = |k: usize| {
+        let hue = slider_value((x0 + x(k) - HANDLE_W / 2.0) / (SLIDER_W - HANDLE_W), s.range);
+        hsla(tint(hue as u16, t.dark))
+    };
+    slider_track(s, x0, x1).children((0..n).map(|k| {
+        // Each goes a little under the next, so that no gap shows between them.
+        let under = if k + 1 < n { 1.0 } else { 0.0 };
+        let (from, to) = (linear_color_stop(color(k), 0.0), linear_color_stop(color(k + 1), 1.0));
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .left(px(x(k)))
+            .w(px(x(k + 1) - x(k) + under))
+            .bg(linear_gradient(90.0, from, to))
+            .when(k == 0, |d| d.rounded_l(px(left)))
+            .when(k + 1 == n, |d| d.rounded_r(px(right)))
+    }))
 }
 
 /// Of the active and the inactive part.
@@ -1111,11 +1190,18 @@ fn slider_parts(t: &Theme, s: &Slider, f: f32, dragging: bool, tab: Tab) -> Vec<
     let hx = HANDLE_W / 2.0 + f * (w - HANDLE_W);
     let a_end = hx - HANDLE_W / 2.0 - SPACE;
     let i_start = hx + HANDLE_W / 2.0 + SPACE;
-    if a_end > 0.0 {
+    if s.knob == Knob::Hue {
+        if a_end > 0.0 {
+            parts.push(hue_track(t, s, 0.0, a_end, ro, INNER).into_any_element());
+        }
+        if i_start < w {
+            parts.push(hue_track(t, s, i_start, w, INNER, ro).into_any_element());
+        }
+    } else if a_end > 0.0 {
         let track = slider_track(s, 0.0, a_end).rounded_l(px(ro)).rounded_r(px(INNER.min(a_end / 2.0)));
         parts.push(track.bg(hsla(active)).into_any_element());
     }
-    if i_start < w {
+    if s.knob != Knob::Hue && i_start < w {
         let track = slider_track(s, i_start, w).rounded_l(px(INNER)).rounded_r(px(ro));
         parts.push(track.bg(hsla(inactive)).into_any_element());
         if w - i_start > th * 1.5 {

@@ -94,6 +94,9 @@ pub struct General {
     pub hotkey_down: String,
     /// Show the brightness indicator after a hotkey.
     pub show_indicator: bool,
+    /// The tray app's colour: a hue in degrees (Material's HCT scale: about 25 is red, 145
+    /// green, 255 blue). None: from the Windows accent colour.
+    pub hue: Option<u16>,
     pub follow_power: FollowPower,
     /// Also send wake-on-LAN when powering on.
     pub wake_on_lan: bool,
@@ -114,6 +117,7 @@ impl Default for General {
             hotkey_up: "Ctrl+Alt+PageUp".into(),
             hotkey_down: "Ctrl+Alt+PageDown".into(),
             show_indicator: true,
+            hue: None,
             follow_power: FollowPower::Off,
             wake_on_lan: true,
             latitude: None,
@@ -287,6 +291,9 @@ impl Config {
                 }
             }
         }
+        if let Some(h) = self.general.hue.filter(|h| *h >= 360) {
+            return Err(format!("general.hue = {h} is outside 0..359"));
+        }
         // Out of range, sunrise and sunset would quietly never come (as in polar night).
         for (what, v, max) in [("latitude", self.general.latitude, 90.0), ("longitude", self.general.longitude, 180.0)]
         {
@@ -402,6 +409,7 @@ const HEADER: &str = "\
 # Hotkeys: modifiers Ctrl, Alt, Shift, Win joined with '+', then a key such as
 #   PageUp, PageDown, Up, Down, F1-F24, A-Z, 0-9, Num+, Num-.
 # follow_power: \"off\", \"sleep\" (PC sleep/resume) or \"display\" (also Windows display off/on).
+# hue: the tray app's colour, 0..359. Without it, it takes the Windows accent colour.
 #
 # Schedule entries:  [[schedule.entry]]  at = \"07:30\" | \"sunrise\" | \"sunset-30m\" | \"sunrise+1h\"
 #                    backlight = 0..50   monitors = [\"Left\"] (optional, default all)
@@ -416,6 +424,17 @@ const HEADER: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hue_is_optional_and_in_degrees() {
+        let c = Config::parse("[general]\nhue = 255").unwrap();
+        assert_eq!(c.general.hue, Some(255));
+        assert_eq!(Config::parse(&c.to_toml()).unwrap(), c);
+        assert!(Config::parse("[general]\nhue = 360").unwrap_err().contains("hue"));
+        // Following Windows leaves it out.
+        assert_eq!(Config::parse("").unwrap().general.hue, None);
+        assert!(!Config::default().to_toml().contains("\nhue"));
+    }
 
     #[test]
     fn round_trip() {

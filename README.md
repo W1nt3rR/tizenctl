@@ -45,8 +45,9 @@ so one app handles every screen on your desk, Samsung or not.
 
 - **The real backlight**, not an overlay, and no on-screen popup on the monitor.
 - **A tray panel** with a slider per monitor, which you can sync. It follows Material 3
-  design, takes its colours from your Windows accent colour, and matches light or dark mode.
-  Its animations stop when **Animation effects** is off in Windows' accessibility settings.
+  design, takes its colours from your Windows accent colour or one you pick, and matches light
+  or dark mode. Its animations stop when **Animation effects** is off in Windows'
+  accessibility settings.
 - **Global hotkeys** with a small on-screen indicator.
 - **A schedule** by time of day or sunrise and sunset, with gentle fades. A manual change
   pauses it until the next entry, so it never fights you.
@@ -164,6 +165,7 @@ page.
 - **Settings** (the gear):
   - start with Windows, the hotkeys, the schedule, and turning the monitors off and on with
     the PC;
+  - the app's colour: the Windows accent colour, a preset, or any hue;
   - all monitors on or off;
   - update checks and the release channel (see [Updates](#updates));
   - finding and pairing monitors, the settings file, the log, and **About**.
@@ -224,6 +226,7 @@ link = true                       # Sync brightness in the tray app
 hotkey_up = "Ctrl+Alt+PageUp"     # modifiers: Ctrl Alt Shift Win; keys: PageUp, F1-F24, A-Z, Num+ ...
 hotkey_down = "Ctrl+Alt+PageDown"
 show_indicator = true
+hue = 255                         # the tray app's colour, 0-359; leave it out to use the Windows accent colour
 follow_power = "off"              # "off" | "sleep" | "display"
 wake_on_lan = true
 latitude = 51.5                   # only needed for sunrise/sunset entries
