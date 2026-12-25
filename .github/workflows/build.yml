@@ -5,8 +5,8 @@ name: Build
 # the portable exes, a portable zip and checksums, with build provenance. Its notes
 # start with the version's section of CHANGELOG.md.
 #
-# The tests, the lints and the release build are separate jobs, because they share no
-# build output: side by side they take as long as the slowest one.
+# The tests, the lints and the release build are separate jobs: they share little build
+# output, so side by side they are done sooner than one after another.
 #
 # Actions are pinned to commits (the tag is in the comment); Dependabot bumps them.
 
