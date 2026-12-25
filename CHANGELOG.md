@@ -9,6 +9,11 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.3
+
+- **Check for updates from the main page:** click the version at the bottom. It says right there whether you are up to date, and turns into "Update" when there is a new version.
+- **Double-clicking** "Check now" no longer starts the update it has just found.
+
 ## 0.8.0-beta.2
 
 - **Screens that are off stay off:** while Windows has the screens off, the tray app no longer asks DDC/CI monitors and laptop screens anything, because some monitors wake up or flicker then. The schedule catches up when the screens come back on.
