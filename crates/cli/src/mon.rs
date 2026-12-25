@@ -179,8 +179,9 @@ impl Mon<'_> {
     /// How a value reads in a sentence: `Warm 1`, `DisplayPort 1`.
     pub fn choice_label(&self, c: Choice, v: &str) -> String {
         match (self, mccs::choice_code(c)) {
-            (Mon::Ddc(_), Some(code)) => {
-                mccs::value_for(code, v).map(|x| mccs::value_label(code, x)).unwrap_or_else(|| v.to_string())
+            (Mon::Ddc(d), Some(code)) => {
+                let value = mccs::value_for(d.maker(), code, v);
+                value.map(|x| mccs::value_label(d.maker(), code, x)).unwrap_or_else(|| v.to_string())
             }
             _ => probe::display_choice(c, v),
         }

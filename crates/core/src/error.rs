@@ -49,6 +49,10 @@ pub enum Error {
     #[error("{display} did not answer over DDC/CI ({message})")]
     Ddc { display: String, message: String },
 
+    /// A DDC/CI monitor took a change, but still has what it had. It doesn't say why.
+    #[error("the monitor kept {kept}. Its own sRGB or HDR setting may lock it")]
+    Kept { kept: String },
+
     /// Windows couldn't read or set a laptop screen's brightness.
     #[error("Windows couldn't {0}")]
     Panel(String),

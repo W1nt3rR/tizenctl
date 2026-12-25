@@ -32,7 +32,7 @@ use crate::config::{check_name, Config};
 use crate::device::Choice;
 use crate::error::{Error, Result};
 use crate::lock::NamedLock;
-use crate::mccs::{self, Caps};
+use crate::mccs::{self, Caps, Maker};
 use crate::panel::{self, Panel};
 use crate::settings::{self, Range, Setting};
 
@@ -50,6 +50,10 @@ pub trait Vcp: Send {
     }
     /// The raw capabilities string.
     fn capabilities(&self) -> Result<String>;
+    /// Whose names its list values have.
+    fn maker(&self) -> Maker {
+        Maker::Other
+    }
 }
 
 /// How a display is reached.
@@ -190,6 +194,10 @@ fn nobody_there(e: HRESULT) -> bool {
 }
 
 impl Vcp for Display {
+    fn maker(&self) -> Maker {
+        Maker::of(&self.info.id)
+    }
+
     fn get(&self, code: u8) -> Result<(u32, u32)> {
         retry(TRIES, || self.get_once(code))
     }
@@ -201,6 +209,9 @@ impl Vcp for Display {
         };
         if mccs::kind(code).is_none() {
             return Err(Error::Unsupported(format!("VCP code {code:02X} is not one tizenctl sends")));
+        }
+        if mccs::resets(self.maker(), code, (value & 0xFF) as u16) {
+            return Err(Error::Unsupported(format!("{value:02X} would reset settings, so tizenctl doesn't send it")));
         }
         // An absolute value: sending it twice does no harm.
         retry(2, || {
@@ -533,17 +544,44 @@ pub fn get_choice(v: &dyn Vcp, c: Choice) -> Result<String> {
     let code = mccs::choice_code(c).ok_or_else(|| unsupported(c.field()))?;
     let (cur, _) = v.get(code)?;
     // The value is in the low byte; some monitors put other bits in the high one.
-    Ok(mccs::value_name(code, (cur & 0xFF) as u16))
+    Ok(mccs::value_name(v.maker(), code, (cur & 0xFF) as u16))
 }
 
 /// Sets a list setting by name, label or number. Returns the name of the value set.
+///
+/// DDC/CI has no way to refuse a change, so a monitor that doesn't allow one just ignores
+/// it. An AOC, for example, locks both of these while its own menu has it on sRGB or HDR. A colour preset or display
+/// mode is therefore read back, and [`Error::Kept`] says what the monitor has instead.
+/// Not an input: once it switched, the monitor may no longer listen to this PC.
 pub fn set_choice(v: &dyn Vcp, c: Choice, name: &str) -> Result<String> {
     let code = mccs::choice_code(c).ok_or_else(|| unsupported(c.field()))?;
-    let value = mccs::value_for(code, name)
+    let maker = v.maker();
+    let value = mccs::value_for(maker, code, name)
         .ok_or_else(|| Error::Other(format!("unknown {} {name:?}", mccs::code_name(code))))?;
     v.set(code, value as u32)?;
-    Ok(mccs::value_name(code, value))
+    if !matches!(c, Choice::ColorTone | Choice::PictureMode) {
+        return Ok(mccs::value_name(maker, code, value));
+    }
+    let mut kept = None;
+    for wait in SWITCHING {
+        std::thread::sleep(wait);
+        // One that can't be read now says nothing about the change.
+        let Ok((now, _)) = v.get(code) else { continue };
+        let now = (now & 0xFF) as u16;
+        if now == value {
+            return Ok(mccs::value_name(maker, code, value));
+        }
+        kept = Some(now);
+    }
+    match kept {
+        Some(now) => Err(Error::Kept { kept: mccs::value_label(maker, code, now) }),
+        None => Ok(mccs::value_name(maker, code, value)),
+    }
 }
+
+/// How long a monitor may take to switch its colour preset or display mode, as waits
+/// before each look at it. A look itself comes 50 ms after the last command.
+const SWITCHING: [Duration; 3] = [Duration::ZERO, Duration::from_millis(400), Duration::from_millis(800)];
 
 /// Switches a monitor on or off. Off uses "off" (DPM) when the monitor lists it,
 /// the hard "off" otherwise; some monitors only come back from either with their
@@ -569,7 +607,9 @@ pub fn set_mute(v: &dyn Vcp, on: bool) -> Result<bool> {
     Ok(on)
 }
 
-/// A pretend display for tests and the tray's demo mode.
+/// A pretend display for tests and the tray's demo mode. It has the habits of real
+/// ones: in Movie mode it ignores another colour preset, and it comes back on with the
+/// brightness it has [`stored`](FakeDisplay::STORED), not the one set over DDC/CI.
 pub struct FakeDisplay {
     caps: String,
     values: Mutex<BTreeMap<u8, (u32, u32)>>,
@@ -579,13 +619,17 @@ pub struct FakeDisplay {
     pub writes: Mutex<Vec<(u8, u32)>>,
     /// How long each command takes. Real monitors need 50 to 150 ms.
     pub delay: Duration,
+    pub maker: Maker,
 }
 
 impl FakeDisplay {
+    /// The brightness it comes back on with.
+    pub const STORED: u32 = 45;
+
     /// A monitor with brightness, contrast, gains, volume, mute, colour presets,
     /// display modes, inputs and power, at mid values.
     pub fn new() -> FakeDisplay {
-        let caps = "(prot(monitor)type(LCD)model(DEMO27)vcp(02 10 12 14(01 05 08 0B) 16 18 1A 60(0F 11 12 1B) 62 87 8D(01 02) D6(01 04) DC(00 03 05))mccs_ver(2.2))";
+        let caps = "(prot(monitor)type(LCD)model(DEMO27)vcp(02 10 12 14(01 05 08 0B) 16 18 1A 60(0F 11 12 1B) 62 87 8D(01 02) D6(01 04) DC(00 03 05 0B 0C))mccs_ver(2.2))";
         let values = [
             (mccs::BRIGHTNESS, (70, 100)),
             (mccs::CONTRAST, (75, 100)),
@@ -615,6 +659,7 @@ impl FakeDisplay {
             offline: false.into(),
             writes: Mutex::new(Vec::new()),
             delay: Duration::ZERO,
+            maker: Maker::Other,
         }
     }
 
@@ -634,6 +679,10 @@ impl Default for FakeDisplay {
 }
 
 impl Vcp for FakeDisplay {
+    fn maker(&self) -> Maker {
+        self.maker
+    }
+
     fn get(&self, code: u8) -> Result<(u32, u32)> {
         self.check()?;
         self.values.lock().unwrap().get(&code).copied().ok_or_else(|| unsupported(mccs::code_name(code)))
@@ -642,9 +691,16 @@ impl Vcp for FakeDisplay {
     fn set(&self, code: u8, value: u32) -> Result<u32> {
         self.check()?;
         let mut values = self.values.lock().unwrap();
-        let entry = values.get_mut(&code).ok_or_else(|| unsupported(mccs::code_name(code)))?;
-        entry.0 = value;
+        let had = values.get(&code).ok_or_else(|| unsupported(mccs::code_name(code)))?.0;
         self.writes.lock().unwrap().push((code, value));
+        let movie = values.get(&mccs::DISPLAY_MODE).is_some_and(|m| m.0 == 3);
+        if code == mccs::COLOR_PRESET && movie {
+            return Ok(value);
+        }
+        values.entry(code).and_modify(|e| e.0 = value);
+        if code == mccs::POWER && value == 1 && had != 1 {
+            values.entry(mccs::BRIGHTNESS).and_modify(|b| b.0 = FakeDisplay::STORED);
+        }
         Ok(value)
     }
 
@@ -751,6 +807,40 @@ mod tests {
         assert_eq!(d.writes.lock().unwrap().last(), Some(&(mccs::POWER, 4)));
         d.offline.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(get_level(&d, Setting::Backlight).unwrap_err().is_offline());
+    }
+
+    #[test]
+    fn a_change_the_monitor_ignores_is_reported() {
+        let d = FakeDisplay::new();
+        assert_eq!(set_choice(&d, Choice::ColorTone, "sRGB").unwrap(), "sRGB");
+        assert_eq!(set_choice(&d, Choice::PictureMode, "Movie").unwrap(), "Movie");
+        let e = set_choice(&d, Choice::ColorTone, "6500K").unwrap_err();
+        assert!(matches!(&e, Error::Kept { kept, .. } if kept == "sRGB"), "{e}");
+        assert!(!e.is_offline() && e.to_string().contains("HDR setting"));
+        // The one it has already is no change.
+        assert_eq!(set_choice(&d, Choice::ColorTone, "sRGB").unwrap(), "sRGB");
+    }
+
+    #[test]
+    fn a_slow_or_unreadable_change_is_not_a_refusal() {
+        /// Says it has the old value for the first few reads, or can't be read.
+        struct Slow(Mutex<Vec<Option<u32>>>);
+        impl Vcp for Slow {
+            fn get(&self, _: u8) -> Result<(u32, u32)> {
+                self.0.lock().unwrap().remove(0).map(|v| (v, 0)).ok_or_else(|| Error::Other("garbled".into()))
+            }
+            fn set(&self, _: u8, value: u32) -> Result<u32> {
+                Ok(value)
+            }
+            fn capabilities(&self) -> Result<String> {
+                Ok(String::new())
+            }
+        }
+        // 0xFF05: other bits in the high byte.
+        for reads in [vec![Some(1), Some(0xFF05)], vec![None, Some(1), Some(5)], vec![None, None, None]] {
+            let d = Slow(Mutex::new(reads.clone()));
+            assert_eq!(set_choice(&d, Choice::ColorTone, "6500K").unwrap(), "6500K", "{reads:?}");
+        }
     }
 
     #[test]

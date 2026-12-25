@@ -289,6 +289,14 @@ monitors, and the command line includes them in `list`, `status` and every other
 - Each shows the settings it lists: brightness, contrast, sharpness, saturation, hue, red,
   green and blue gain and black level, volume and mute, plus its **colour presets** (sRGB,
   6500 K, User 1…), **display modes** and **inputs** on its *Mode and input* tab.
+- Many monitors forget a brightness set over DDC/CI when they are switched off, and come
+  back with the one from their own menu. While it runs, the tray app sets it again once it
+  notices that the monitor is back, usually within seconds.
+- DDC/CI can't tell what a monitor calls its own display modes. AOC's have their names
+  (FPS, RTS, Racing…); other makers' own modes are numbered (**Mode 11**).
+- A monitor can lock its colour preset and display mode while it is set to sRGB or HDR in its
+  own menu. It then ignores a change, and the app says so. On an AOC, set *Picture → Color
+  Space* to *Panel Native*.
 - Each keeps **its own scale**, usually 0–100, as in its on-screen menu. Sync brightness,
   the hotkeys and the schedule move it by the same share as the Samsung monitors.
 - **Power** off and on is offered when the monitor lists it. Many monitors stop answering

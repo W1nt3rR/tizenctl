@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tizen_core::config::{self, Channel, Config, FollowPower};
 use tizen_core::ddc::{self, Link, Vcp};
 use tizen_core::discovery::{self, Found, Sweep};
-use tizen_core::mccs::{self, Caps};
+use tizen_core::mccs::{self, Caps, Maker};
 use tizen_core::probe::display_choice;
 use tizen_core::schedule::Runner;
 use tizen_core::settings::{self, scale, scale_step, Range};
@@ -54,6 +54,8 @@ const TIMER_DISPLAYS: usize = 5;
 const TIMER_TOOLTIP: usize = 6;
 /// One-shot: the main page shows the version again, see [`Updater::show_version`].
 pub const TIMER_VERSION: usize = 7;
+/// Runs while a DDC/CI monitor that just came back is looked at again, see [`SETTLE`].
+const TIMER_SETTLE: usize = 8;
 /// How long after a change that is. Telling the taskbar takes a while, too long to do
 /// at every step of a slider.
 const TOOLTIP_DELAY_MS: u32 = 200;
@@ -63,6 +65,13 @@ const DETECT_EVERY: u32 = 5;
 /// Reading what a display has takes seconds and keeps it busy, so after a failure
 /// it is not tried again before this.
 const CAPS_RETRY: Duration = Duration::from_secs(4 * 60);
+
+/// When to look at a DDC/CI monitor again after it was off or gone. Many forget what was
+/// set over DDC/CI then and start with the brightness from their own menu, some only once
+/// they have shown a picture for a while.
+const SETTLE: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(6), Duration::from_secs(15)];
+/// Displays wake slowly after the PC does or the screens come on.
+const WAKING: Duration = Duration::from_secs(5);
 
 /// Background rediscovery (SSDP only) while a monitor is offline: first after this
 /// long, then backing off to the maximum while nothing turns up.
@@ -137,6 +146,7 @@ pub struct MonState {
     /// (empty for mute and power, which it has when they are present).
     pub settings: Vec<Setting>,
     pub lists: HashMap<Choice, Vec<String>>,
+    maker: Maker,
     pub values: HashMap<Setting, i64>,
     pub online: Option<bool>,
     pub offline_since: Option<Instant>,
@@ -158,6 +168,34 @@ pub struct MonState {
     doing: Option<(Doing, Instant)>,
     /// A full refresh is under way.
     reading: bool,
+    /// Since when it is back from being off or gone, and how often it was looked at since
+    /// (see [`SETTLE`]). Until that is over, its brightness is not one anybody chose.
+    settling: Option<(Instant, usize)>,
+    /// It didn't answer the last look for displays.
+    silent: bool,
+}
+
+/// The brightness each DDC/CI monitor should have, by its id, once tizenctl has set it.
+/// It outlasts the monitor's state, as one that is switched off can vanish from Windows.
+#[derive(Debug, Default)]
+struct Levels(HashMap<String, i64>);
+
+impl Levels {
+    fn set(&mut self, id: String, v: i64) {
+        self.0.insert(id, v);
+    }
+
+    /// The monitor has `v`: set with its own buttons, if that is something new. Then it
+    /// should keep that.
+    fn heard(&mut self, id: &str, v: i64) {
+        if let Some(level) = self.0.get_mut(id) {
+            *level = v;
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<i64> {
+        self.0.get(id).copied()
+    }
 }
 
 impl MonState {
@@ -230,6 +268,25 @@ impl MonState {
         self.doing = None;
         self.reading = false;
         self.held.clear();
+    }
+
+    /// It is back from being off or gone, or will be after `wait`. Samsung monitors
+    /// remember their settings, and Windows sees to a laptop screen.
+    fn settle(&mut self, wait: Duration) {
+        if self.kind == Kind::Ddc {
+            self.settling = Some((Instant::now() + wait, 0));
+        }
+    }
+
+    /// Whether to look at it again now ([`SETTLE`]), and whether that is the last time.
+    fn settle_step(&mut self, now: Instant) -> Option<bool> {
+        let (since, n) = self.settling?;
+        if now.saturating_duration_since(since) < SETTLE[n] {
+            return None;
+        }
+        let last = n + 1 == SETTLE.len();
+        self.settling = (!last).then_some((since, n + 1));
+        Some(last)
     }
 
     pub fn is_tizen(&self) -> bool {
@@ -335,6 +392,7 @@ pub struct App {
     /// Every display that has answered since the app started, by id: what it has, and
     /// when it was asked. One of these that is silent is off, not without DDC/CI.
     answered: RefCell<HashMap<String, (Caps, Instant)>>,
+    levels: RefCell<Levels>,
     /// When the next look for displays set by [`App::detect_in`] is.
     look_due: Cell<Option<Instant>>,
     detecting: Cell<bool>,
@@ -397,6 +455,7 @@ impl App {
             workers: RefCell::new(Vec::new()),
             ddc: RefCell::new(Vec::new()),
             answered: RefCell::new(HashMap::new()),
+            levels: RefCell::new(Levels::default()),
             look_due: Cell::new(None),
             detecting: Cell::new(false),
             detect_again: Cell::new(false),
@@ -908,7 +967,12 @@ impl App {
                     let known = answered.get(&d.info.id);
                     let ask = known.is_none_or(|(caps, read)| caps.vcp.is_empty() && read.elapsed() >= CAPS_RETRY);
                     let (caps, caps_read) = if ask && d.answered() {
-                        (d.capabilities().map(|s| Caps::parse(&s)).unwrap_or_default(), Instant::now())
+                        let raw = d.capabilities();
+                        match &raw {
+                            Ok(s) => log!("{}: {s}", d.info.name),
+                            Err(e) => log!("{e}"),
+                        }
+                        (raw.map(|s| Caps::parse(&s)).unwrap_or_default(), Instant::now())
                     } else {
                         known.cloned().unwrap_or_else(|| (Caps::default(), Instant::now()))
                     };
@@ -965,9 +1029,61 @@ impl App {
                 workers.push(Some(w));
             }
         }
+        if self.mons.borrow().iter().any(|m| m.settling.is_some()) {
+            self.watch_settling();
+        }
         self.flyout.clamp_page(self.mons.borrow().len());
         self.update_tooltip();
         self.flyout.relayout();
+    }
+
+    /// The id of the display that `mons[i]` is, if it is one, out of `n` monitors.
+    fn display_id(&self, i: usize, n: usize) -> Option<String> {
+        let ddc = self.ddc.borrow();
+        let k = i.checked_sub(n - ddc.len())?;
+        ddc.get(k).filter(|d| d.info.link == Link::Ddc).map(|d| d.info.id.clone())
+    }
+
+    /// The displays wake up: they may have forgotten their brightness.
+    fn settle_all(&self) {
+        self.mons.borrow_mut().iter_mut().for_each(|m| m.settle(WAKING));
+        self.watch_settling();
+    }
+
+    fn watch_settling(&self) {
+        unsafe { SetTimer(Some(self.hwnd), TIMER_SETTLE, 1_000, None) };
+    }
+
+    /// Looks again at the DDC/CI monitors that came back a moment ago, and gives them the
+    /// brightness they had if they have lost it.
+    fn settle_tick(&self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut mons = self.mons.borrow_mut();
+            let n = mons.len();
+            for (i, m) in mons.iter_mut().enumerate() {
+                let Some(last) = m.settle_step(now) else { continue };
+                // One that is off again starts over when it is back.
+                if m.usable() && !m.resting(self.screens_on.get()) {
+                    due.push((i, last, self.display_id(i, n)));
+                }
+            }
+            if mons.iter().all(|m| m.settling.is_none()) {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
+                }
+            }
+        }
+        for (i, last, id) in due {
+            if let Some(v) = id.and_then(|id| self.levels.borrow().get(&id)) {
+                self.job(i, Job::Keep(v));
+            }
+            if last {
+                // The rest was perhaps read while it was still waking up, too.
+                self.job(i, Job::RefreshFull);
+            }
+        }
     }
 
     pub fn toggle_link(&self) {
@@ -989,8 +1105,16 @@ impl App {
         let woke;
         {
             let mut mons = self.mons.borrow_mut();
+            let n = mons.len();
             let Some(m) = mons.get_mut(i) else { return };
             let was_standby = m.standby();
+            // Its brightness, and whether tizenctl set it.
+            let brightness = match &msg.event {
+                Event::Value(Setting::Backlight, v) | Event::Restored { now: v, .. } => Some((*v, true)),
+                Event::Read(Setting::Backlight, v) => Some((*v, false)),
+                Event::Snapshot(s) => s.values.iter().find(|(k, _)| *k == Setting::Backlight).map(|(_, v)| (*v, false)),
+                _ => None,
+            };
             let switched_on = matches!(&msg.event, Event::PowerDone(p) if p == "powerOn");
             let asof = msg.asof;
             if !matches!(msg.event, Event::Error(_) | Event::Refreshed) {
@@ -1029,6 +1153,10 @@ impl App {
                 Event::Read(s, v) => {
                     m.worked(None);
                     m.heard_level(s, v, asof, self.dragged(i, s));
+                }
+                Event::Restored { was, now } => {
+                    log!("{}: came back with brightness {was}, set to {now} again", m.name);
+                    m.heard_level(Setting::Backlight, now, asof, self.dragged(i, Setting::Backlight));
                 }
                 // Refreshes read the power state too, so it says nothing about a change.
                 Event::Choice(Choice::Power, v) => m.heard_choice(Choice::Power, Some(v), asof),
@@ -1097,6 +1225,18 @@ impl App {
                 }
             }
             woke = (was_standby || switched_on) && !m.standby() && m.online == Some(true);
+            if came_back || woke {
+                m.settle(Duration::ZERO);
+            }
+            let chosen = m.settling.is_none() && !m.standby();
+            let current = m.up_to_date(Field::Level(Setting::Backlight), asof);
+            if let (Some((v, set)), Some(id), true) = (brightness, self.display_id(i, n), current) {
+                match set {
+                    true => self.levels.borrow_mut().set(id, v),
+                    false if chosen => self.levels.borrow_mut().heard(&id, v),
+                    false => {}
+                }
+            }
         }
         if let Some(name) = retry_schedule {
             self.runner.borrow_mut().forget(&name);
@@ -1104,6 +1244,7 @@ impl App {
         if came_back || woke {
             // Power, input and mode may all have changed while it was away or off.
             self.job(i, Job::RefreshFull);
+            self.watch_settling();
         }
         if came_back {
             self.discovery_interval.set(DISCOVERY_MIN);
@@ -1253,8 +1394,8 @@ impl App {
             );
         }
         if on {
-            // They wake slowly.
-            self.detect_in(Duration::from_secs(5));
+            self.settle_all();
+            self.detect_in(WAKING);
         }
         if self.cfg.borrow().general.follow_power == FollowPower::Display {
             self.power_all(on, if on { "Windows turned displays on" } else { "Windows turned displays off" }, false);
@@ -1321,9 +1462,9 @@ impl App {
             // wake timers, wake-on-LAN): refresh, but don't light up the monitors.
             PBT_APMRESUMEAUTOMATIC => {
                 self.runner.borrow_mut().reset();
+                self.settle_all();
                 self.refresh_quietly(true);
-                // Displays wake slowly: look for DDC/CI ones once they have.
-                self.detect_in(Duration::from_secs(5));
+                self.detect_in(WAKING);
             }
             // Sent only when a person woke the PC.
             PBT_APMRESUMESUSPEND if follow != FollowPower::Off => self.power_all(true, "PC resumed by the user", false),
@@ -1428,8 +1569,9 @@ impl App {
                 Choice::ColorTone => st.color_tone.as_deref(),
                 _ => None,
             };
-            let label =
-                |v: &str| mccs::value_for(code, v).map_or_else(|| v.to_string(), |x| mccs::value_label(code, x));
+            let label = |v: &str| {
+                mccs::value_for(st.maker, code, v).map_or(v.to_string(), |x| mccs::value_label(st.maker, code, x))
+            };
             return st
                 .lists
                 .get(&c)
@@ -1691,13 +1833,18 @@ fn merge_displays(
             st.name = d.info.name.clone();
             st.kind = d.info.link.into();
             st.settings = ddc::settings_of(&d.caps);
-            st.lists = ddc_lists(&d.caps);
+            st.maker = d.vcp.maker();
+            st.lists = ddc_lists(&d.caps, st.maker);
             if let Some((v, range)) = d.brightness {
                 st.ranges.insert(Setting::Backlight, range);
                 // A value it already has may be newer.
                 st.values.entry(Setting::Backlight).or_insert(v);
             }
-            let back = st.online == Some(false) && d.brightness.is_some();
+            let back = (st.online == Some(false) || st.silent) && d.brightness.is_some();
+            st.silent = d.brightness.is_none();
+            if new || back {
+                st.settle(Duration::ZERO);
+            }
             let (w, refresh) = match worker {
                 Some(w) => {
                     w.use_display(Arc::clone(&d.vcp));
@@ -1717,14 +1864,17 @@ fn merge_displays(
 
 /// The values a DDC/CI monitor lists for each list setting. Mute and power are
 /// there (with no values) when it has them.
-fn ddc_lists(caps: &Caps) -> HashMap<Choice, Vec<String>> {
+fn ddc_lists(caps: &Caps, maker: Maker) -> HashMap<Choice, Vec<String>> {
     caps.choices()
         .into_iter()
         .map(|c| {
             let code = mccs::choice_code(c).expect("a list setting");
             let values = match c {
                 Choice::Mute | Choice::Power => Vec::new(),
-                _ => caps.values(code).iter().map(|&v| mccs::value_name(code, v)).collect(),
+                _ => {
+                    let offered = caps.values(code).iter().filter(|&&v| !mccs::resets(maker, code, v));
+                    offered.map(|&v| mccs::value_name(maker, code, v)).collect()
+                }
             };
             (c, values)
         })
@@ -1869,6 +2019,7 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.look_due.set(None);
                     app.detect_quietly();
                 }
+                TIMER_SETTLE => app.settle_tick(),
                 TIMER_TOOLTIP => {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP);
@@ -2014,6 +2165,74 @@ mod tests {
         assert_eq!(merged[0].0.settings, [Setting::Backlight, Setting::Contrast]);
         assert_eq!(merged[0].0.range(Setting::Backlight), (0, 100));
         merged.into_iter().for_each(|(_, w, _)| w.stop());
+    }
+
+    #[test]
+    fn an_aoc_lists_its_modes_by_name() {
+        let caps = Caps::parse("(vcp(10 14(01 02 05 0B) DC(00 0B 0C 0D 0E 0F 10 8F)))");
+        let lists = ddc_lists(&caps, Maker::Aoc);
+        // Without 8F, which resets the colours.
+        assert_eq!(lists[&Choice::PictureMode], ["Off", "FPS", "RTS", "Racing", "Gamer1", "Gamer2", "Gamer3"]);
+        assert_eq!(lists[&Choice::ColorTone], ["sRGB", "Native", "6500K", "User"]);
+        let other = ddc_lists(&caps, Maker::Other);
+        assert_eq!(other[&Choice::PictureMode][..3], ["Standard", "0x0B", "0x0C"]);
+    }
+
+    #[test]
+    fn a_monitor_that_comes_back_is_looked_at_again() {
+        let a = fake();
+        let first = [display("A", "DELL U27", &a, "(vcp(10))")];
+        let merged = merge_displays(Vec::new(), &first);
+        assert!(merged[0].0.settling.is_some(), "it may have been switched on just now");
+        let mut before = listed(&first, merged);
+        before[0].1.settling = None;
+        // Found again as it was: nothing to do.
+        let mut before = listed(&first, merge_displays(before, &first));
+        assert!(before[0].1.settling.is_none());
+        // It was silent at one look and answers at the next, all between two refreshes.
+        before[0].0.brightness = None;
+        let silent = [DdcDisplay { brightness: None, ..first[0].clone() }];
+        let before = listed(&silent, merge_displays(before, &silent));
+        assert!(before[0].1.settling.is_none());
+        let merged = merge_displays(before, &first);
+        assert!(merged[0].0.settling.is_some());
+        merged.into_iter().for_each(|(_, w, _)| w.stop());
+
+        // Samsung monitors remember their settings, and Windows sees to a laptop screen.
+        for kind in [Kind::Tizen, Kind::Panel] {
+            let mut m = MonState { kind, ..Default::default() };
+            m.settle(Duration::ZERO);
+            assert!(m.settling.is_none());
+        }
+    }
+
+    #[test]
+    fn it_is_looked_at_a_few_times_while_it_settles() {
+        let mut m = MonState { kind: Kind::Ddc, ..Default::default() };
+        m.settle(WAKING);
+        let start = m.settling.unwrap().0;
+        assert_eq!(m.settle_step(start - WAKING), None, "still waking up");
+        let mut looks = Vec::new();
+        for s in 0..60 {
+            if let Some(last) = m.settle_step(start + Duration::from_secs(s)) {
+                looks.push((s, last));
+            }
+        }
+        assert_eq!(looks, [(2, false), (6, false), (15, true)]);
+        assert!(m.settling.is_none());
+    }
+
+    #[test]
+    fn only_a_brightness_set_here_is_kept() {
+        let mut levels = Levels::default();
+        levels.heard("A", 45);
+        assert_eq!(levels.get("A"), None, "tizenctl hasn't touched it");
+        levels.set("A".into(), 70);
+        levels.heard("B", 45);
+        assert_eq!((levels.get("A"), levels.get("B")), (Some(70), None));
+        // Changed with its own buttons.
+        levels.heard("A", 55);
+        assert_eq!(levels.get("A"), Some(55));
     }
 
     #[test]

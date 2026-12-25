@@ -14,7 +14,7 @@ use tizen_core::ddc::{self, Vcp};
 use tizen_core::mccs::{self, Caps};
 use tizen_core::pending::Pending;
 use tizen_core::power::{self, WakeOutcome};
-use tizen_core::settings::Range;
+use tizen_core::settings::{self, Range};
 use tizen_core::{Choice, Device, Error, Monitor, Setting, Target};
 
 use crate::bus;
@@ -26,6 +26,9 @@ pub enum Job {
     /// Every value plus power/input/mode, for the flyout and menus.
     RefreshFull,
     SetChoice(Choice, String),
+    /// The brightness a DDC/CI monitor had before it was off or gone: sets it again if
+    /// the monitor has another one now.
+    Keep(i64),
     Mute(bool),
     PowerOn {
         wol: bool,
@@ -48,6 +51,7 @@ impl Job {
         match self {
             Job::RefreshQuick | Job::RefreshFull => None,
             Job::SetChoice(c, _) => Some(Field::Choice(*c)),
+            Job::Keep(_) => Some(Field::Level(Setting::Backlight)),
             Job::Mute(_) => Some(Field::Choice(Choice::Mute)),
             Job::PowerOn { .. } | Job::PowerOff | Job::Reboot => Some(Field::Choice(Choice::Power)),
         }
@@ -77,6 +81,11 @@ pub enum Event {
     Value(Setting, i64),
     /// A level that was only read.
     Read(Setting, i64),
+    /// The monitor came back with another brightness than it had, and got it again.
+    Restored {
+        was: i64,
+        now: i64,
+    },
     Choice(Choice, String),
     Mute(bool),
     PowerDone(String),
@@ -249,6 +258,10 @@ impl Worker {
         let (m, cv) = &*self.shared;
         let mut g = m.lock().unwrap();
         g.pending.push(s, t);
+        if s == Setting::Backlight {
+            // This is what it should have now.
+            g.jobs.retain(|(_, j)| !matches!(j, Job::Keep(_)));
+        }
         cv.notify_one();
         next_request()
     }
@@ -516,6 +529,17 @@ fn ddc_job(
             known.clear();
             vec![Event::Choice(*c, ddc::set_choice(vcp, *c, v)?)]
         }
+        Job::Keep(v) => {
+            let s = Setting::Backlight;
+            let (was, range) = ddc::get_level(vcp, s)?;
+            let now = settings::clamp(*v, range);
+            ranges.insert(s, range);
+            if was != now {
+                ddc::set_level(vcp, s, Target::Abs(now), now, range)?;
+            }
+            known.insert(s, (now, Instant::now()));
+            vec![if was == now { Event::Read(s, now) } else { Event::Restored { was, now } }]
+        }
         Job::Mute(on) => vec![Event::Mute(ddc::set_mute(vcp, *on)?)],
         Job::PowerOn { .. } => {
             ddc::set_power(vcp, true, caps)?;
@@ -537,6 +561,7 @@ fn job_name(j: &Job) -> &'static str {
         Job::SetChoice(Choice::PictureMode, _) => "picture mode",
         Job::SetChoice(Choice::ColorTone, _) => "colour tone",
         Job::SetChoice(..) => "setting",
+        Job::Keep(_) => Setting::Backlight.name(),
         Job::Mute(_) => "mute",
         Job::PowerOn { .. } => "power on",
         Job::PowerOff => "power off",
@@ -626,6 +651,8 @@ fn do_job(
             known.clear();
             vec![Event::Choice(*c, dev.set_choice(*c, v)?)]
         }
+        // Samsung monitors remember it.
+        Job::Keep(_) => Vec::new(),
         Job::Mute(on) => vec![Event::Mute(dev.set_mute(*on)?)],
         Job::PowerOff => {
             dev.power_off()?;
@@ -875,6 +902,53 @@ mod tests {
         assert!(matches!(&events[4], Event::Error(f) if f.what == "reboot" && f.field == Some(POWER)));
         let writes = fake.writes.lock().unwrap().clone();
         assert_eq!(writes, [(0x10, 75), (0x60, 0x11), (0x8D, 0x01), (0xD6, 0x04)]);
+    }
+
+    #[test]
+    fn a_monitor_that_forgot_its_brightness_gets_it_again() {
+        let fake = Arc::new(ddc::FakeDisplay::new());
+        let power_cycle = |s: &mut Shared| {
+            s.pending.push(Setting::Backlight, Target::Abs(60));
+            s.push(Job::PowerOff);
+            s.push(Job::RefreshQuick);
+            // The off before it would be dropped as the older power request.
+            s.jobs.push_back((next_request(), Job::PowerOn { wol: false }));
+            s.push(Job::Keep(60));
+            s.push(Job::RefreshQuick);
+            s.push(Job::Keep(60));
+        };
+        let events = ddc_events(&fake, power_cycle, 9);
+        assert!(matches!(events[5], Event::Restored { was: 45, now: 60 }), "{events:?}");
+        assert!(matches!(events[7], Event::Read(Setting::Backlight, 60)), "{events:?}");
+        assert!(matches!(events[8], Event::Read(Setting::Backlight, 60)), "{events:?}");
+        // Written once: it had the right one at the second check.
+        let writes = fake.writes.lock().unwrap().clone();
+        assert_eq!(writes, [(0x10, 60), (0xD6, 0x04), (0xD6, 0x01), (0x10, 60)]);
+    }
+
+    #[test]
+    fn a_new_brightness_replaces_the_one_to_keep() {
+        let w = Worker {
+            id: next_id(),
+            shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())),
+            display: None,
+            thread: None,
+        };
+        w.job(Job::Keep(60));
+        w.set(Setting::Contrast, Target::Abs(10));
+        assert_eq!(w.shared.0.lock().unwrap().jobs.len(), 1);
+        w.set(Setting::Backlight, Target::Abs(20));
+        assert!(w.shared.0.lock().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn an_ignored_preset_says_what_the_monitor_has() {
+        let fake = Arc::new(ddc::FakeDisplay::new());
+        fake.set(mccs::DISPLAY_MODE, 3).unwrap();
+        let events = ddc_events(&fake, |s| _ = s.push(Job::SetChoice(Choice::ColorTone, "sRGB".into())), 1);
+        let Event::Error(f) = &events[0] else { panic!("{events:?}") };
+        assert_eq!((f.field, f.choice.as_deref()), (Some(Field::Choice(Choice::ColorTone)), Some("6500K")));
+        assert!(!f.offline && f.err.contains("kept 6500 K"), "{}", f.err);
     }
 
     #[test]

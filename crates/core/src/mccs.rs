@@ -28,6 +28,34 @@ pub const HUE: u8 = 0x90;
 pub const POWER: u8 = 0xD6;
 pub const DISPLAY_MODE: u8 = 0xDC;
 
+/// Who made a monitor, as far as it matters here: makers give the list codes values of
+/// their own, which DDC/CI has no names for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Maker {
+    #[default]
+    Other,
+    Aoc,
+}
+
+impl Maker {
+    /// From a display's id, which starts with its EDID code: the maker's three letters and
+    /// a product number.
+    pub fn of(id: &str) -> Maker {
+        match id.get(..3) {
+            Some(m) if m.eq_ignore_ascii_case("AOC") => Maker::Aoc,
+            _ => Maker::Other,
+        }
+    }
+}
+
+/// AOC's display mode that isn't one: it resets the colours.
+const AOC_RESET_COLOR: u16 = 0x8F;
+
+/// Whether a list code's value resets something. Those are never offered or sent.
+pub fn resets(maker: Maker, code: u8, v: u16) -> bool {
+    maker == Maker::Aoc && code == DISPLAY_MODE && v == AOC_RESET_COLOR
+}
+
 /// Whether a code holds a level (a slider) or one of a list of values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -94,9 +122,48 @@ pub fn code_name(code: u8) -> &'static str {
 }
 
 /// Values of the list codes: the name tizenctl uses (as in `tizenctl input HDMI1`),
-/// and the label shown in the panel.
-fn values(code: u8) -> &'static [(u16, &'static str, &'static str)] {
+/// and the label shown in the panel. A maker's own list stands in for the standard one,
+/// so that a name never means two values.
+fn values(maker: Maker, code: u8) -> &'static [(u16, &'static str, &'static str)] {
     match code {
+        // As AOC's i-Menu has them (github.com/rockowitz/ddcutil/issues/669). The first
+        // seven are Gaming Mode in the monitor's own menu.
+        DISPLAY_MODE if maker == Maker::Aoc => &[
+            (0x00, "Off", "Off"),
+            (0x0B, "FPS", "FPS"),
+            (0x0C, "RTS", "RTS"),
+            (0x0D, "Racing", "Racing"),
+            (0x0E, "Gamer1", "Gamer 1"),
+            (0x0F, "Gamer2", "Gamer 2"),
+            (0x10, "Gamer3", "Gamer 3"),
+            (0x80, "Standard", "Standard"),
+            (0x81, "Text", "Text"),
+            (0x82, "Reading", "Reading"),
+            (0x83, "Internet", "Internet"),
+            (0x84, "Movie", "Movie"),
+            (0x85, "Sports", "Sports"),
+            (0x86, "Photographer", "Photographer"),
+            (0x8E, "Uniformity", "Uniformity"),
+            (0x90, "HDROff", "HDR off"),
+            (0x91, "HDRDisplay", "HDR display"),
+            (0x92, "HDRPicture", "HDR picture"),
+            (0x93, "HDRMovie", "HDR movie"),
+            (0x94, "HDRGame", "HDR game"),
+            (0x95, "HDRNative", "HDR native"),
+            (0xB0, "Eco", "Eco"),
+        ],
+        COLOR_PRESET if maker == Maker::Aoc => &[
+            (0x01, "sRGB", "sRGB"),
+            (0x02, "Native", "Native"),
+            (0x04, "5000K", "5000 K"),
+            (0x05, "6500K", "6500 K"),
+            (0x06, "7500K", "7500 K"),
+            (0x07, "8200K", "8200 K"),
+            (0x08, "9300K", "9300 K"),
+            (0x0A, "11500K", "11500 K"),
+            (0x0B, "User", "User"),
+            (0x0E, "AdobeRGB", "Adobe RGB"),
+        ],
         INPUT => &[
             (0x01, "VGA1", "VGA 1"),
             (0x02, "VGA2", "VGA 2"),
@@ -163,33 +230,50 @@ fn values(code: u8) -> &'static [(u16, &'static str, &'static str)] {
 }
 
 /// The name of a list code's value, or its hex number (`0x1F`) when MCCS has none.
-pub fn value_name(code: u8, v: u16) -> String {
-    match values(code).iter().find(|(x, ..)| *x == v) {
+pub fn value_name(maker: Maker, code: u8, v: u16) -> String {
+    match values(maker, code).iter().find(|(x, ..)| *x == v) {
         Some((_, name, _)) => name.to_string(),
         None => format!("0x{v:02X}"),
     }
 }
 
-/// The label of a list code's value, for the panel.
-pub fn value_label(code: u8, v: u16) -> String {
-    match values(code).iter().find(|(x, ..)| *x == v) {
-        Some((_, _, label)) => label.to_string(),
-        None => format!("0x{v:02X}"),
+/// The label of a list code's value, for the panel. Makers add values of their own,
+/// display modes above all, and DDC/CI can't tell what the monitor calls them: those
+/// are numbered (`Mode 11`), unless the maker's names are known.
+pub fn value_label(maker: Maker, code: u8, v: u16) -> String {
+    match (values(maker, code).iter().find(|(x, ..)| *x == v), numbered(code)) {
+        (Some((_, _, label)), _) => label.to_string(),
+        (None, Some(what)) => format!("{what} {v}"),
+        (None, None) => format!("0x{v:02X}"),
     }
 }
 
-/// The value for a name, a label, or a number (`0x1F` or `31`), for a list code. A
-/// colour temperature may leave out its K. A list value is one byte, so a bigger
+/// What a list code's values without a name are called, before their number.
+fn numbered(code: u8) -> Option<&'static str> {
+    match code {
+        DISPLAY_MODE => Some("Mode"),
+        COLOR_PRESET => Some("Preset"),
+        INPUT => Some("Input"),
+        _ => None,
+    }
+}
+
+/// The value for a name, a label (`Mode 11` too), or a number (`0x1F` or `31`), for a
+/// list code. A colour temperature may leave out its K. A list value is one byte, so a bigger
 /// number is not one.
-pub fn value_for(code: u8, name: &str) -> Option<u16> {
+pub fn value_for(maker: Maker, code: u8, name: &str) -> Option<u16> {
     let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
     let want = norm(name);
     let kelvin = (code == COLOR_PRESET).then(|| format!("{want}k"));
     let named = |s: &str| norm(s) == want || kelvin.as_ref().is_some_and(|k| norm(s) == *k);
-    if let Some((v, ..)) = values(code).iter().find(|(_, n, l)| named(n) || named(l)) {
+    if let Some((v, ..)) = values(maker, code).iter().find(|(_, n, l)| named(n) || named(l)) {
         return Some(*v);
     }
     let name = name.trim();
+    let name = match numbered(code).and_then(|what| Some((name.get(..what.len())?, name.get(what.len()..)?, what))) {
+        Some((start, rest, what)) if start.eq_ignore_ascii_case(what) => rest.trim_start(),
+        _ => name,
+    };
     let number = match name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
         Some(hex) => u8::from_str_radix(hex, 16),
         None => name.parse::<u8>(),
@@ -417,26 +501,65 @@ mod tests {
 
     #[test]
     fn value_names_round_trip() {
-        assert_eq!(value_name(INPUT, 0x11), "HDMI1");
-        assert_eq!(value_label(INPUT, 0x0F), "DisplayPort 1");
-        assert_eq!(value_name(INPUT, 0x1F), "0x1F");
-        assert_eq!(value_for(INPUT, "HDMI1"), Some(0x11));
-        assert_eq!(value_for(INPUT, "hdmi 1"), Some(0x11));
-        assert_eq!(value_for(INPUT, "DisplayPort 1"), Some(0x0F));
-        assert_eq!(value_for(INPUT, "usb-c"), Some(0x1B));
-        assert_eq!(value_for(INPUT, "0x1f"), Some(0x1F));
-        assert_eq!(value_for(INPUT, "17"), Some(17));
-        assert_eq!(value_for(INPUT, "Thunderbolt"), None);
-        assert_eq!(value_for(COLOR_PRESET, "6500 K"), Some(0x05));
-        assert_eq!(value_for(COLOR_PRESET, "6500"), Some(0x05));
-        assert_eq!(value_for(COLOR_PRESET, "11500"), Some(0x0A));
-        assert_eq!(value_for(COLOR_PRESET, "5"), Some(0x05));
+        assert_eq!(value_name(Maker::Other, INPUT, 0x11), "HDMI1");
+        assert_eq!(value_label(Maker::Other, INPUT, 0x0F), "DisplayPort 1");
+        assert_eq!(value_name(Maker::Other, INPUT, 0x1F), "0x1F");
+        // Values MCCS has no name for: the maker's own.
+        assert_eq!(value_label(Maker::Other, DISPLAY_MODE, 0x0B), "Mode 11");
+        assert_eq!(value_label(Maker::Other, COLOR_PRESET, 0x0E), "Preset 14");
+        assert_eq!(value_label(Maker::Other, INPUT, 0x1F), "Input 31");
+        assert_eq!(value_label(Maker::Other, POWER, 0x07), "0x07");
+        for name in ["Mode 11", "mode 11", "mode11", "0x0B", "11"] {
+            assert_eq!(value_for(Maker::Other, DISPLAY_MODE, name), Some(0x0B), "{name}");
+        }
+        assert_eq!(value_for(Maker::Other, DISPLAY_MODE, "Mode"), None);
+        assert_eq!(value_for(Maker::Other, DISPLAY_MODE, "Mödé 11"), None);
+        assert_eq!(value_for(Maker::Other, INPUT, "HDMI1"), Some(0x11));
+        assert_eq!(value_for(Maker::Other, INPUT, "hdmi 1"), Some(0x11));
+        assert_eq!(value_for(Maker::Other, INPUT, "DisplayPort 1"), Some(0x0F));
+        assert_eq!(value_for(Maker::Other, INPUT, "usb-c"), Some(0x1B));
+        assert_eq!(value_for(Maker::Other, INPUT, "0x1f"), Some(0x1F));
+        assert_eq!(value_for(Maker::Other, INPUT, "17"), Some(17));
+        assert_eq!(value_for(Maker::Other, INPUT, "Thunderbolt"), None);
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "6500 K"), Some(0x05));
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "6500"), Some(0x05));
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "11500"), Some(0x0A));
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "5"), Some(0x05));
         // Not a preset, and too big to be a value.
-        assert_eq!(value_for(COLOR_PRESET, "6400"), None);
-        assert_eq!(value_for(COLOR_PRESET, "0x1964"), None);
-        assert_eq!(value_label(DISPLAY_MODE, 0x09), "Standard (low power)");
-        assert_eq!(value_name(POWER, 0x05), "powerOff");
-        assert_eq!(value_name(MUTE, 0x01), "muteOn");
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "6400"), None);
+        assert_eq!(value_for(Maker::Other, COLOR_PRESET, "0x1964"), None);
+        assert_eq!(value_label(Maker::Other, DISPLAY_MODE, 0x09), "Standard (low power)");
+        assert_eq!(value_name(Maker::Other, POWER, 0x05), "powerOff");
+        assert_eq!(value_name(Maker::Other, MUTE, 0x01), "muteOn");
+    }
+
+    #[test]
+    fn aoc_modes_have_their_names() {
+        assert_eq!(Maker::of("AOC2704#5&1a2b3c&0&UID4353"), Maker::Aoc);
+        for id in ["DEL41B8#5&1a2b3c&0&UID4353", "DISPLAY1-0", "AO", "", "éé"] {
+            assert_eq!(Maker::of(id), Maker::Other, "{id}");
+        }
+        let label = |v| value_label(Maker::Aoc, DISPLAY_MODE, v);
+        let gaming: Vec<String> = [0x00, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10].map(label).into();
+        assert_eq!(gaming, ["Off", "FPS", "RTS", "Racing", "Gamer 1", "Gamer 2", "Gamer 3"]);
+        assert_eq!(label(0x11), "Mode 17");
+        assert_eq!(value_label(Maker::Aoc, COLOR_PRESET, 0x0E), "Adobe RGB");
+        assert_eq!(value_label(Maker::Aoc, INPUT, 0x11), "HDMI 1");
+        // Every value can be chosen by what it is called.
+        for code in [DISPLAY_MODE, COLOR_PRESET, INPUT] {
+            for v in 0..=0xFF {
+                for name in [value_name(Maker::Aoc, code, v), value_label(Maker::Aoc, code, v)] {
+                    assert_eq!(value_for(Maker::Aoc, code, &name), Some(v), "{code:02X} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_resets_is_known() {
+        assert!(resets(Maker::Aoc, DISPLAY_MODE, 0x8F));
+        assert!(!resets(Maker::Aoc, DISPLAY_MODE, 0x8E) && !resets(Maker::Aoc, COLOR_PRESET, 0x8F));
+        assert!(!resets(Maker::Other, DISPLAY_MODE, 0x8F));
     }
 
     #[test]

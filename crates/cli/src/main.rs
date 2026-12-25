@@ -1058,8 +1058,9 @@ fn probe_ddc(m: &Mon, caps: &Caps, quiet: bool) -> Map<String, Value> {
         let text = match (&read, kind) {
             (Ok((cur, max)), mccs::Kind::Level(_)) => format!("{cur} of {max}"),
             (Ok((cur, _)), mccs::Kind::List(_)) => {
-                let options = values.iter().map(|&v| mccs::value_label(code, v)).collect::<Vec<_>>().join(", ");
-                format!("{} (of {options})", mccs::value_label(code, (cur & 0xFF) as u16))
+                let options =
+                    values.iter().map(|&v| mccs::value_label(d.maker(), code, v)).collect::<Vec<_>>().join(", ");
+                format!("{} (of {options})", mccs::value_label(d.maker(), code, (cur & 0xFF) as u16))
             }
             (Err(e), _) => format!("-- {e}"),
         };

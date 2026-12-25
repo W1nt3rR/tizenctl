@@ -30,7 +30,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
     paired. It also adds "Demo DDC" and "Laptop screen" (`ddc::FakeDisplay`) with real
     workers, and doesn't look for real ones. `[[ddc]]` entries with the ids `DEMO` and
     `LAPTOP` rename or hide them. These two answer as slowly as real monitors, so drag their
-    sliders to see late replies.
+    sliders to see late replies. Demo DDC also has the bad habits of real ones: it comes
+    back on with brightness 45, and ignores colour presets in Movie mode.
   - There is no DDC/CI monitor on the development PC (the G70Ds refuse it), so DDC/CI
     changes are tested against `FakeDisplay` and the demo, then released as a beta. It is a
     laptop, so its own screen can be tested, but only with the lid open: Windows leaves the
@@ -216,6 +217,16 @@ Code rules:
   - While Windows has the screens off (`App::screens_on`), nothing the user didn't ask for
     may talk to them: some monitors wake up or flicker. Use `refresh_quietly` and
     `detect_quietly` for that, and `MonState::resting` for anything new.
+  - Many monitors come back on with the brightness from their own menu. `App::levels` keeps
+    the last one tizenctl set, by display id, and `Job::Keep` sets it again while the
+    monitor settles (`SETTLE`). Until then, what it reports is not taken as chosen by the
+    user. Only do this after a sign that it was off or gone: turning on HDR or a game's
+    display mode changes the brightness too, and that must stay.
+  - A monitor can't refuse a change over DDC/CI, it just ignores it. `ddc::set_choice`
+    reads colour presets and display modes back and returns `Error::Kept`.
+  - `mccs::Maker` has the makers whose own list values are known (AOC). Add values only from
+    a source that names them, and check for ones that reset something: `mccs::resets` keeps
+    those from being offered or sent.
   - Set a step with `Target::Rel`, so that a laptop screen with few levels moves
     (`Vcp::step`), and everything else with `Target::Abs`, so that it doesn't flicker.
 - **What the panel shows** (`MonState` in `app.rs`, `Message::asof` in `worker.rs`):
