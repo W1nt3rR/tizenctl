@@ -46,6 +46,7 @@ so one app handles every screen on your desk, Samsung or not.
 - **The real backlight**, not an overlay, and no on-screen popup on the monitor.
 - **A tray panel** with a slider per monitor, which you can sync. It follows Material 3
   design, takes its colours from your Windows accent colour, and matches light or dark mode.
+  Its animations stop when **Animation effects** is off in Windows' accessibility settings.
 - **Global hotkeys** with a small on-screen indicator.
 - **A schedule** by time of day or sunrise and sunset, with gentle fades. A manual change
   pauses it until the next entry, so it never fights you.

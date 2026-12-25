@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, AsyncApp, Bounds, Context, Pixels, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    div, point, px, AsyncApp, Bounds, Context, Pixels, SharedString, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use tizen_core::Setting;
 use windows::Win32::Foundation::HWND;
@@ -52,6 +52,9 @@ pub struct Osd {
     reveal: Cell<bool>,
     /// Counts shows, so a countdown from an earlier press doesn't hide it.
     shows: Cell<u64>,
+    /// Counts the times it came up: its bars then start where they are, and only move
+    /// with the presses that follow.
+    opened: Cell<u64>,
 }
 
 impl Osd {
@@ -131,6 +134,8 @@ impl Osd {
                 } else {
                     // Drawn off-screen first, so the old values never flash.
                     self.reveal.set(true);
+                    self.opened.set(self.opened.get() + 1);
+                    cx.update(crate::motion::follow_windows);
                     set_client_rect(hwnd, left, OFFSCREEN_Y, Some((w, h)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
                 let _ = handle.update(cx, |_, window, _| window.refresh());
@@ -206,7 +211,8 @@ impl Render for OsdView {
         let Some(app) = crate::app::app() else { return div() };
         let t = app.theme.get();
         let mons = app.mons.borrow();
-        let rows = mons.iter().filter(|m| listed(m)).map(|m| {
+        let opened = app.osd.opened.get();
+        let rows = mons.iter().enumerate().filter(|(_, m)| listed(m)).map(|(i, m)| {
             let v = m.values.get(&Setting::Backlight).copied().filter(|_| m.usable());
             let label = if m.online == Some(false) || m.standby() || m.doing().is_some() {
                 "off".to_string()
@@ -218,6 +224,7 @@ impl Render for OsdView {
             let refused = m.problem(Field::Level(Setting::Backlight)).is_some();
             let (g, c) = if refused { (glyph::ERROR, t.error) } else { (glyph::SUN, t.on_surface_variant) };
             div()
+                .id(SharedString::from(format!("{opened} {i}")))
                 .h(px(ROW))
                 .px(px(16.0))
                 .flex()
@@ -225,7 +232,7 @@ impl Render for OsdView {
                 .gap(px(12.0))
                 .child(icon(g, 20.0, 24.0, c))
                 .child(text(m.name.clone(), Type::LabelLarge, t.on_surface).w(px(NAME_W)).truncate())
-                .child(div().flex_1().child(progress(pct, t.primary, t.secondary_container).h(px(8.0))))
+                .child(div().flex_1().child(progress(pct, 8.0, t.primary, t.secondary_container)))
                 .child(text(label, Type::LabelLarge, t.on_surface).w(px(32.0)).text_right())
         });
         div()

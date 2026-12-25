@@ -112,6 +112,9 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   switches, sliders, segmented buttons, chips and buttons, `Notice` cards), the type
   scale and the icon glyphs. A `Ui` collects a page's elements; GPUI lays them out and
   handles hover, press and keyboard focus.
+- `motion.rs`: Material 3 motion: the springs, `Surface` (what is behind a control: fill,
+  outline, hover layer, ripple, squarer corners while pressed), the tabs' `Indicator`, and
+  `on_change` for a new page or word.
 - `osd.rs`: the hotkey indicator (a GPUI window that never takes focus).
 - `theme.rs`: Material 3 colour roles generated from the Windows accent colour
   (`material-colors`, tonal spot scheme), and dark mode for the right-click menu.
@@ -232,6 +235,13 @@ Code rules:
   - Follow Material 3. Take colours from `Theme` roles, never hard-coded values, and use
     the `ui::Type` scale. Build new controls in `ui.rs` with state layers and a focus
     ring.
+  - Animate with `motion.rs`, not with timers or GPUI's `hover`/`active` styles (they switch
+    at once). A new control gets a `Surface` as its first child, and a value that changes
+    gets `with_spring(motion::to(..))`. Three rules: a slider follows the pointer without
+    easing while it is dragged (`Drag::moved`); nothing animates as the panel opens, because
+    the window first shows its old picture; and nothing may keep moving, because an idle
+    panel uses no CPU. "Animation effects" off in Windows turns all of it off
+    (`motion::follow_windows`).
   - Nothing moves under the pointer: a control's outcome goes in its own row, in the space
     that is already there (see `Updater::status`), not in a card at the top of the page. The
     tabs of a monitor's page are all as tall as the tallest one so far.

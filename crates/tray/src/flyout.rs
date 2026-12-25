@@ -44,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{app, cursor_pos, Action, App};
+use crate::motion::{self, on_change};
 use crate::theme::Theme;
 use crate::ui::{self, hsla, slider_pos, with_alpha, Ui, TABS_H, TOP_BAR_H, WIDTH};
 use crate::{log, osd, pages};
@@ -66,6 +67,20 @@ pub enum Page {
     About,
 }
 
+impl Page {
+    /// How far from the main page it is.
+    fn depth(self) -> u8 {
+        match self {
+            Page::Main => 0,
+            Page::Monitor(_) | Page::Settings => 1,
+            Page::About => 2,
+        }
+    }
+}
+
+/// How far a new page or tab slides in (DIPs).
+const ENTER: f32 = 24.0;
+
 /// The tabs of a monitor's page.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Section {
@@ -85,6 +100,8 @@ pub struct Drag {
     pub at: f32,
     /// How far from the handle's middle it was picked up, on the same scale.
     grab: f32,
+    /// The pointer has moved since. Until then the handle may glide to it.
+    pub moved: bool,
 }
 
 /// A wheel that scrolls the page doesn't start moving a slider that comes under the
@@ -337,6 +354,11 @@ pub struct Flyout {
     wheel: Cell<f32>,
     /// When the wheel last scrolled the page.
     scrolled_at: Cell<Option<Instant>>,
+    /// Counts the pages and the tabs shown on screen, so that a new one comes in with a
+    /// movement, and which way that one goes (DIPs).
+    pages: Cell<u64>,
+    tabs: Cell<u64>,
+    enter: Cell<f32>,
     /// The tallest tab of a monitor's page so far. The others are drawn as tall, so
     /// that the tabs stay where they are.
     tab_h: Cell<f32>,
@@ -498,7 +520,11 @@ impl Flyout {
             Hit::Page(page) => self.go(page),
             Hit::Back => self.back(),
             Hit::Section(s) => {
-                self.section.set(s);
+                let old = self.section.replace(s);
+                if old != s {
+                    self.tabs.set(self.tabs.get() + 1);
+                    self.enter.set(if s as u8 > old as u8 { ENTER } else { -ENTER });
+                }
                 self.scroll_to(0.0);
                 self.relayout();
             }
@@ -590,6 +616,7 @@ impl Flyout {
         let center = self.anchor_center();
         let (work, scale, left) = monitor_at(center);
         self.max_h.set(Self::max_height(work, scale));
+        cx.update(motion::follow_windows);
         let Some(handle) = self.window(cx).await else { return };
         let (Some(hwnd), Some(app)) = (self.hwnd(), app()) else { return };
         let _ = handle.update(cx, |panel, window, cx| {
@@ -698,6 +725,9 @@ impl Flyout {
         if !self.visible.get() || self.page.get() != page || self.drawn.get() == page {
             return;
         }
+        // Further into the app comes from the right, going back from the left.
+        self.enter.set(if page.depth() >= self.drawn.get().depth() { ENTER } else { -ENTER });
+        self.pages.set(self.pages.get() + 1);
         self.draw_page(page);
         self.requested.set(h);
         self.stale.set(0);
@@ -784,7 +814,8 @@ pub fn start_drag(mon: usize, setting: Setting, x: f32, handle: Option<f32>) {
     let Some(app) = app() else { return };
     let pos = slider_pos(x);
     let near = handle.filter(|h| ((pos - h) * ui::SLIDER_W).abs() <= 10.0);
-    let drag = Drag { mon, setting, at: near.unwrap_or(pos.clamp(0.0, 1.0)), grab: near.map_or(0.0, |h| pos - h) };
+    let (at, grab) = near.map_or((pos.clamp(0.0, 1.0), 0.0), |h| (h, pos - h));
+    let drag = Drag { mon, setting, at, grab, moved: false };
     app.flyout.drag.set(Some(drag));
     if near.is_none() {
         drag_value(drag);
@@ -795,7 +826,7 @@ pub fn start_drag(mon: usize, setting: Setting, x: f32, handle: Option<f32>) {
 /// The pointer moved to `x` with the button down.
 fn drag_to(x: f32, window: &mut Window) {
     let Some((app, d)) = app().and_then(|a| a.flyout.drag().map(|d| (a, d))) else { return };
-    let d = Drag { at: (slider_pos(x) - d.grab).clamp(0.0, 1.0), ..d };
+    let d = Drag { at: (slider_pos(x) - d.grab).clamp(0.0, 1.0), moved: true, ..d };
     app.flyout.drag.set(Some(d));
     window.refresh();
     drag_value(d);
@@ -1044,7 +1075,17 @@ impl Render for Panel {
                     }
                 }
             })
-            .child(div().w_full().flex().flex_col().children(body.finish()));
+            .child({
+                let (key, from, items) = (format!("{} {}", f.pages.get(), f.tabs.get()), f.enter.get(), body.finish());
+                on_change("body", key, move |p| {
+                    let body = div().w_full().relative().left(px(from * (1.0 - p))).opacity(p.clamp(0.0, 1.0));
+                    body.flex().flex_col().children(items)
+                })
+            });
+        let items = head.finish();
+        let head = on_change("head", f.pages.get().to_string(), move |p| {
+            div().w_full().flex_shrink_0().flex().flex_col().opacity(p.clamp(0.0, 1.0)).children(items)
+        });
 
         // Slider drags follow the pointer anywhere, until the button is let go.
         let drags = canvas(
@@ -1105,7 +1146,7 @@ impl Render for Panel {
                     app.show_menu(p.x, p.y);
                 })
             })
-            .children(head.finish())
+            .child(head)
             .child(content)
             .children(thumb)
             .children(measure)

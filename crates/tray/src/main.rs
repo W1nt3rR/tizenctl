@@ -10,6 +10,7 @@ mod hotkeys;
 mod icon;
 #[macro_use]
 mod log;
+mod motion;
 mod osd;
 mod pages;
 mod theme;

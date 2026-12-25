@@ -6,18 +6,20 @@
 //! gives hover, press and keyboard focus (Tab, Enter, Space) to every control.
 //! Clicks go to [`crate::flyout::activate`], outside GPUI's update.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, AnyElement, Bounds, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton, Pixels,
-    ScrollDelta, SharedString, Stateful,
+    canvas, div, px, AnimationExt, AnyElement, Bounds, Div, ElementId, FocusHandle, FontWeight, Hsla, MouseButton,
+    Pixels, ScrollDelta, SharedString, SpringPlayback, Stateful,
 };
 use tizen_core::Setting;
 
 use crate::flyout::{self, Hit};
+use crate::motion::{self, mix, mix_color, on_change, Indicator, Surface};
 use crate::theme::{Color, Theme};
 
 /// Glyphs from Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10),
@@ -55,9 +57,7 @@ pub const SLIDER_W: f32 = GROUP_W - 2.0 * PAD;
 const GAP: f32 = 2.0;
 const R_OUTER: f32 = 20.0;
 const R_INNER: f32 = 4.0;
-/// State-layer opacities, and those of disabled content and containers.
-const HOVER: f32 = 0.08;
-const PRESS: f32 = 0.10;
+/// Opacities of disabled content and containers.
 const DIM: f32 = 0.38;
 const DIM_FILL: f32 = 0.12;
 const BUTTON_H: f32 = 40.0;
@@ -128,12 +128,6 @@ pub fn with_alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
 }
 
-/// `layer` at `alpha` over an opaque `base`: Material's state layers.
-fn over(base: Color, layer: Color, alpha: f32) -> Color {
-    let mix = |b: f32, l: f32| b + (l - b) * alpha;
-    Color { r: mix(base.r, layer.r), g: mix(base.g, layer.g), b: mix(base.b, layer.b), a: base.a }
-}
-
 /// Text in one style and colour; trimmed with an ellipsis unless `wrap`.
 pub fn text(s: impl Into<SharedString>, ty: Type, c: Color) -> Div {
     let (size, line, medium) = ty.metrics();
@@ -168,6 +162,14 @@ pub fn icon(glyph: &'static str, size: f32, box_size: f32, c: Color) -> Div {
 fn id(hit: Hit, n: usize) -> ElementId {
     ElementId::Name(SharedString::from(format!("{hit:?}#{n}")))
 }
+
+/// All four corners.
+fn round(r: f32) -> [f32; 4] {
+    [r; 4]
+}
+
+/// A control's border, clear but for the focus ring.
+const RING: f32 = 2.0;
 
 /// Keyboard focus in one part of the panel: a handle per control, kept across
 /// frames by element id, and where each control was drawn in the last frame.
@@ -222,9 +224,12 @@ fn control(el: Stateful<Div>, hit: Hit, ring: Color, tab: Tab) -> Stateful<Div> 
         .focus_visible(move |s| s.border_color(hsla(ring)))
 }
 
-/// A clickable control that has its own outline: the outline becomes the ring.
+/// A clickable control that has its own outline: the ring goes over it.
 fn outlined_control(el: Stateful<Div>, hit: Hit, ring: Color, tab: Tab) -> Stateful<Div> {
-    clickable(el, hit, tab).focus_visible(move |s| s.border_color(hsla(ring)))
+    clickable(el, hit, tab)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |s| s.border_color(hsla(ring)))
 }
 
 // ---------- widget descriptions ----------
@@ -527,6 +532,7 @@ impl<'a> Ui<'a> {
         let t = self.t;
         let id = self.id(hit);
         let tab = self.tab(&id);
+        let surface = Surface::new(&id, RING, round(20.0)).layer(c).morph();
         let el = div()
             .id(id)
             .size(px(40.0))
@@ -535,8 +541,7 @@ impl<'a> Ui<'a> {
             .items_center()
             .justify_center()
             .rounded_full()
-            .hover(move |s| s.bg(hsla(with_alpha(c, HOVER))))
-            .active(move |s| s.bg(hsla(with_alpha(c, PRESS))))
+            .child(surface)
             .child(icon(glyph, 20.0, 24.0, c));
         control(el, hit, t.secondary, tab)
     }
@@ -545,34 +550,29 @@ impl<'a> Ui<'a> {
     /// indicator under its label.
     pub fn tabs(&mut self, tabs: &[Opt]) {
         let t = self.t;
-        let mut row = div().h(px(TABS_H)).flex_shrink_0().flex().border_b_1().border_color(hsla(t.outline_variant));
+        let selected = Rc::new(Cell::new(None));
+        let mut row =
+            div().h(px(TABS_H)).flex_shrink_0().relative().flex().border_b_1().border_color(hsla(t.outline_variant));
         for tab in tabs {
-            let fg = if tab.selected { t.primary } else { t.on_surface_variant };
-            let label = div()
-                .relative()
-                .h_full()
-                .flex()
-                .items_center()
-                .child(text(tab.label.to_string(), Type::TitleSmall, fg).whitespace_nowrap())
-                .when(tab.selected, |d| {
-                    d.child(div().absolute().bottom_0().left_0().right_0().h(px(3.0)).rounded_t(px(3.0)).bg(hsla(fg)))
-                });
+            let name = tab.label.to_string();
+            let words = div().with_spring("label", motion::to(motion::EFFECTS, tab.selected), move |d, on| {
+                let fg = mix_color(t.on_surface_variant, t.primary, on.0);
+                d.child(text(name, Type::TitleSmall, fg).whitespace_nowrap())
+            });
+            let label = div().relative().h_full().flex().items_center().child(words).when(tab.selected, |d| {
+                let selected = Rc::clone(&selected);
+                d.child(canvas(move |b, _, _| selected.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
+            });
             let id = self.id(tab.hit);
             let stop = self.tab(&id);
-            let cell = div()
-                .id(id)
-                .flex_1()
-                .h_full()
-                .flex()
-                .justify_center()
-                .when(!tab.selected, |d| {
-                    d.hover(move |s| s.bg(hsla(over(t.bg, t.on_surface, HOVER))))
-                        .active(move |s| s.bg(hsla(over(t.bg, t.on_surface, PRESS))))
-                })
-                .child(label);
+            let mut surface = Surface::new(&id, RING, round(8.0));
+            if !tab.selected {
+                surface = surface.layer(t.on_surface);
+            }
+            let cell = div().id(id).flex_1().h_full().flex().justify_center().child(surface).child(label);
             row = row.child(control(cell, tab.hit, t.secondary, stop).rounded(px(8.0)));
         }
-        self.push(row);
+        self.push(row.child(Indicator { label: selected, color: t.primary }));
     }
 
     /// A list subheader: a short title over the next group.
@@ -590,6 +590,8 @@ impl<'a> Ui<'a> {
         let (ty, c) = if l.quiet { (Type::BodySmall, t.on_surface_variant) } else { (Type::LabelMedium, t.primary) };
         let room = l.labels.iter().map(|s| text(s.to_string(), Type::LabelMedium, c).h_0().invisible());
         let tab = self.tab(&id);
+        let surface = Surface::new(&id, RING, round(14.0)).layer(c).morph();
+        let label = l.label.to_string();
         let el = div()
             .id(id)
             .h(px(28.0))
@@ -600,9 +602,8 @@ impl<'a> Ui<'a> {
             .items_center()
             .justify_center()
             .rounded_full()
-            .hover(move |s| s.bg(hsla(over(t.bg, c, HOVER))))
-            .active(move |s| s.bg(hsla(over(t.bg, c, PRESS))))
-            .child(text(l.label.to_string(), ty, c))
+            .child(surface)
+            .child(on_change("label", label.clone(), move |p| text(label, ty, c).opacity(p)))
             .children(room);
         control(el, l.hit, t.secondary, tab)
     }
@@ -702,7 +703,7 @@ impl<'a> Ui<'a> {
             .flex_col()
             .child(line(n.title.clone(), Type::TitleSmall, fg))
             .children(n.detail.clone().map(|d| text(d, Type::BodyMedium, fg)))
-            .children(n.progress.map(|pct| progress(pct, fg, with_alpha(fg, 0.24)).mt(px(12.0))))
+            .children(n.progress.map(|pct| div().mt(px(12.0)).child(progress(pct, 4.0, fg, with_alpha(fg, 0.24)))))
             .children(button.map(|b| div().mt(px(12.0)).flex().justify_end().child(b)));
         self.push(
             div()
@@ -740,11 +741,11 @@ impl<'a> Ui<'a> {
         let fg = t.on_surface;
         let fg2 = if row.error { t.error } else { t.on_surface_variant };
         let icon_c = t.on_surface_variant;
-        let group_name = SharedString::from(format!("row{}", self.ids + 1));
+        let id = row.hit.map(|h| self.id(h));
 
         let trailing: Option<AnyElement> = match &row.trailing {
             Trailing::None => None,
-            Trailing::Switch(on) => Some(switch(&t, *on, group_name.clone()).into_any_element()),
+            Trailing::Switch(on) => Some(switch(&t, *on, id.as_ref()).into_any_element()),
             Trailing::Chevron => Some(icon(glyph::CHEVRON_RIGHT, 16.0, 20.0, icon_c).into_any_element()),
             Trailing::Launch => Some(icon(glyph::LAUNCH, 16.0, 20.0, icon_c).into_any_element()),
             Trailing::Value(s) => Some(text(s.clone(), Type::LabelLarge, icon_c).flex_shrink_0().into_any_element()),
@@ -768,7 +769,7 @@ impl<'a> Ui<'a> {
             .child(line(row.headline.clone(), if row.title { Type::TitleMedium } else { Type::BodyLarge }, fg))
             .children(match row.progress {
                 // As tall as a line of text.
-                Some(p) => Some(progress(p, t.primary, t.secondary_container).my(px(8.0))),
+                Some(p) => Some(div().my(px(8.0)).child(progress(p, 4.0, t.primary, t.secondary_container))),
                 None => row.sub.clone().map(|s| text(s, Type::BodyMedium, fg2)),
             });
         let head = div()
@@ -806,22 +807,13 @@ impl<'a> Ui<'a> {
         };
 
         let card = div().w_full().bg(hsla(t.card)).rounded_t(px(top)).rounded_b(px(bottom)).overflow_hidden();
-        let layer = move |r: f32| (hsla(over(t.card, t.on_surface, HOVER)), hsla(over(t.card, t.on_surface, PRESS)), r);
         if one_line {
             let inner = div().h(px(56.0)).flex().items_center().child(head.w_full());
-            return match row.hit {
-                Some(h) => {
-                    let (hover, press, _) = layer(0.0);
-                    let id = self.id(h);
+            return match row.hit.zip(id) {
+                Some((h, id)) => {
                     let tab = self.tab(&id);
-                    let el = div()
-                        .id(id)
-                        .group(group_name)
-                        .hover(move |s| s.bg(hover))
-                        .active(move |s| s.bg(press))
-                        .rounded_t(px(top))
-                        .rounded_b(px(bottom))
-                        .child(inner);
+                    let surface = Surface::new(&id, RING, [top, top, bottom, bottom]).layer(t.on_surface);
+                    let el = div().id(id).child(surface).child(inner);
                     card.child(control(el, h, t.secondary, tab).rounded_t(px(top)).rounded_b(px(bottom)))
                         .into_any_element()
                 }
@@ -830,18 +822,12 @@ impl<'a> Ui<'a> {
         }
         // With a control below, only the text part responds to the row's hit.
         let top_part = div().pt(px(10.0)).pb(px(if has_below { gap } else { bottom_pad - 2.0 })).child(head);
-        let top_part = match row.hit {
-            Some(h) => {
-                let (hover, press, _) = layer(0.0);
+        let top_part = match row.hit.zip(id) {
+            Some((h, id)) => {
                 let radius_b = if has_below { 0.0 } else { bottom };
-                let id = self.id(h);
                 let tab = self.tab(&id);
-                let el = div()
-                    .id(id)
-                    .group(group_name)
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(press))
-                    .child(top_part);
+                let surface = Surface::new(&id, RING, [top, top, radius_b, radius_b]).layer(t.on_surface);
+                let el = div().id(id).child(surface).child(top_part);
                 control(el, h, t.secondary, tab).rounded_t(px(top)).rounded_b(px(radius_b)).into_any_element()
             }
             None => top_part.border_2().border_color(gpui::transparent_black()).into_any_element(),
@@ -859,15 +845,22 @@ impl<'a> Ui<'a> {
         let n = opts.len();
         let mut row = div().h(px(BUTTON_H)).flex().rounded_full().border_1().border_color(hsla(t.outline));
         for (k, o) in opts.iter().enumerate() {
-            let fg = if o.selected { t.on_secondary_container } else { t.on_surface };
-            let content = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .when(o.selected, |d| d.child(icon(glyph::CHECK, 16.0, 18.0, fg)))
-                .child(line(o.label.to_string(), Type::LabelLarge, fg));
+            let label = o.label.to_string();
+            let content = div().flex().items_center().min_w_0().with_spring(
+                "content",
+                motion::to(motion::FAST, o.selected),
+                move |d, on| {
+                    let fg = mix_color(t.on_surface, t.on_secondary_container, on.0);
+                    d.child(check(on.0, fg)).child(line(label, Type::LabelLarge, fg))
+                },
+            );
             let id = self.id(o.hit);
+            let (left, right) = (if k == 0 { r } else { 0.0 }, if k + 1 == n { r } else { 0.0 });
+            let mut surface = Surface::new(&id, RING, [left, right, right, left])
+                .fill(with_alpha(t.secondary_container, if o.selected { 1.0 } else { 0.0 }));
+            if !o.selected {
+                surface = surface.layer(t.on_surface);
+            }
             let seg = div()
                 .id(id.clone())
                 .flex_grow(1.0)
@@ -876,18 +869,18 @@ impl<'a> Ui<'a> {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(k == 0, |d| d.rounded_l(px(r)))
-                .when(k + 1 == n, |d| d.rounded_r(px(r)))
-                .when(o.selected, |d| d.bg(hsla(t.secondary_container)))
-                .when(!o.selected, |d| {
-                    d.hover(move |s| s.bg(hsla(over(t.card, t.on_surface, HOVER))))
-                        .active(move |s| s.bg(hsla(over(t.card, t.on_surface, PRESS))))
-                })
+                .rounded_l(px(left))
+                .rounded_r(px(right))
+                .child(surface)
                 .child(content);
             if k > 0 {
                 row = row.child(div().w(px(1.0)).h_full().flex_shrink_0().bg(hsla(t.outline)));
             }
-            row = row.child(if o.selected { seg } else { control(seg, o.hit, t.secondary, self.tab(&id)) });
+            row = row.child(if o.selected {
+                seg.border_2().border_color(gpui::transparent_black())
+            } else {
+                control(seg, o.hit, t.secondary, self.tab(&id))
+            });
         }
         row
     }
@@ -898,28 +891,31 @@ impl<'a> Ui<'a> {
         let mut set = div().flex().flex_wrap().gap(px(8.0));
         for o in opts {
             let id = self.id(o.hit);
+            let label = o.label.to_string();
+            let content = div().flex().items_center().with_spring(
+                "content",
+                motion::to(motion::FAST, o.selected),
+                move |d, on| {
+                    let fg = mix_color(t.on_surface_variant, t.on_secondary_container, on.0);
+                    d.pl(px(mix(16.0, 7.0, on.0))).pr(px(mix(16.0, 15.0, on.0))).child(check(on.0, fg)).child(text(
+                        label,
+                        Type::LabelLarge,
+                        fg,
+                    ))
+                },
+            );
+            let fill = with_alpha(t.secondary_container, if o.selected { 1.0 } else { 0.0 });
+            let surface = Surface::new(&id, 1.0, round(8.0)).fill(fill).outline(if o.selected {
+                t.secondary_container
+            } else {
+                t.outline_variant
+            });
             let chip = div().id(id.clone()).h(px(CHIP_H)).flex().items_center().rounded(px(8.0));
             let chip = if o.selected {
-                let fg = t.on_secondary_container;
-                chip.pl(px(8.0))
-                    .pr(px(16.0))
-                    .gap(px(8.0))
-                    .bg(hsla(t.secondary_container))
-                    .child(icon(glyph::CHECK, 16.0, 18.0, fg))
-                    .child(text(o.label.to_string(), Type::LabelLarge, fg))
+                chip.border_1().border_color(gpui::transparent_black()).child(surface).child(content)
             } else {
-                let chip = chip.px(px(16.0)).border_1().border_color(hsla(t.outline_variant)).child(text(
-                    o.label.to_string(),
-                    Type::LabelLarge,
-                    t.on_surface_variant,
-                ));
-                outlined_control(
-                    chip.hover(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, HOVER))))
-                        .active(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, PRESS)))),
-                    o.hit,
-                    t.secondary,
-                    self.tab(&id),
-                )
+                let chip = chip.child(surface.layer(t.on_surface_variant)).child(content);
+                outlined_control(chip, o.hit, t.secondary, self.tab(&id))
             };
             set = set.child(chip);
         }
@@ -942,169 +938,129 @@ impl<'a> Ui<'a> {
             (bg.map(|_| fill), with_alpha(t.on_surface, DIM), outline.map(|_| fill))
         };
         let id = self.id(b.hit);
+        let border = if outline.is_some() { 1.0 } else { RING };
+        let mut surface = Surface::new(&id, border, round(BUTTON_H / 2.0))
+            .fill(bg.unwrap_or(with_alpha(t.card, 0.0)))
+            .outline(outline.unwrap_or(with_alpha(fg, 0.0)));
+        if b.enabled {
+            surface = surface.layer(fg).morph();
+        }
         let el = div()
             .id(id.clone())
             .h(px(BUTTON_H))
             .flex_shrink_0()
-            .px(px(16.0))
+            .px(px(16.0 - border))
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
-            .when_some(bg, |d, bg| d.bg(hsla(bg)))
-            .when_some(outline, |d, c| d.border_1().border_color(hsla(c)))
+            .child(surface)
             .child(text(b.label.to_string(), Type::LabelLarge, fg).whitespace_nowrap());
-        if !b.enabled {
-            return el;
-        }
-        let base = bg.unwrap_or(t.card);
-        let el =
-            el.hover(move |s| s.bg(hsla(over(base, fg, HOVER)))).active(move |s| s.bg(hsla(over(base, fg, PRESS))));
-        let tab = self.tab(&id);
-        match outline {
-            Some(_) => outlined_control(el, b.hit, t.secondary, tab),
-            None => control(el, b.hit, t.secondary, tab).px(px(14.0)),
+        match (b.enabled, outline) {
+            (true, Some(_)) => outlined_control(el, b.hit, t.secondary, self.tab(&id)),
+            (true, None) => control(el, b.hit, t.secondary, self.tab(&id)),
+            (false, _) => el.border(px(border)).border_color(gpui::transparent_black()),
         }
     }
+}
+
+/// The check mark of a selected option and the room after it, which open up with `on`.
+fn check(on: f32, c: Color) -> Div {
+    let on = on.clamp(0.0, 1.0);
+    div().flex_shrink_0().w(px(26.0 * on)).overflow_hidden().opacity(on).child(icon(glyph::CHECK, 16.0, 18.0, c))
 }
 
 /// An on/off switch, 52 × 32: outlined with a small handle when off, filled with a
-/// large handle and a check mark when on. The handle grows while its row is pressed.
-fn switch(t: &Theme, on: bool, group: SharedString) -> Div {
-    let track = div().w(px(52.0)).h(px(32.0)).flex_shrink_0().rounded_full().flex().items_center();
-    if on {
-        track.bg(hsla(t.primary)).justify_end().pr(px(4.0)).child(
-            div()
-                .id("switch-handle")
-                .size(px(24.0))
+/// large handle and a check mark when on. The handle slides over, and grows while its
+/// row (`id`) is pressed.
+fn switch(t: &Theme, on: bool, id: Option<&ElementId>) -> impl IntoElement {
+    let t = *t;
+    let pressed = id.is_some_and(motion::is_pressed);
+    div().flex_shrink_0().with_spring("switch", motion::to(motion::FAST, on), move |d, on| {
+        let on = on.0;
+        d.child(div().with_spring("pressed", motion::to(motion::FAST, pressed), move |d, pressed| {
+            let size = mix(mix(16.0, 24.0, on.clamp(0.0, 1.0)), 28.0, pressed.0.clamp(0.0, 1.0));
+            // Inside the 2 dp border.
+            let middle = mix(16.0, 36.0, on) - 2.0;
+            d.relative()
+                .w(px(52.0))
+                .h(px(32.0))
                 .rounded_full()
-                .bg(hsla(t.on_primary))
-                .flex()
-                .items_center()
-                .justify_center()
-                .group_active(group, |s| s.size(px(28.0)).mr(px(-2.0)))
-                .child(icon(glyph::CHECK, 12.0, 16.0, t.on_primary_container)),
-        )
-    } else {
-        track.bg(hsla(t.surface_highest)).border_2().border_color(hsla(t.outline)).pl(px(6.0)).child(
-            div()
-                .id("switch-handle")
-                .size(px(16.0))
-                .rounded_full()
-                .bg(hsla(t.outline))
-                .group_active(group, |s| s.size(px(28.0)).ml(px(-6.0))),
-        )
-    }
+                .bg(hsla(mix_color(t.surface_highest, t.primary, on)))
+                .border_2()
+                .border_color(hsla(mix_color(t.outline, t.primary, on)))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(middle - size / 2.0))
+                        .top(px(14.0 - size / 2.0))
+                        .size(px(size))
+                        .rounded_full()
+                        .bg(hsla(mix_color(t.outline, t.on_primary, on)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            icon(glyph::CHECK, 12.0, 16.0, t.on_primary_container)
+                                .opacity((on * 2.0 - 1.0).clamp(0.0, 1.0)),
+                        ),
+                )
+        }))
+    })
 }
 
 /// Material 3's linear progress indicator: the done part, a gap, the rest and a
-/// stop dot.
-pub fn progress(pct: u8, active: Color, track: Color) -> Div {
-    let f = pct.min(100) as f32 / 100.0;
-    div()
-        .h(px(4.0))
-        .w_full()
-        .flex()
-        .items_center()
-        .when(f > 0.0, |d| d.child(div().h_full().flex_basis(gpui::relative(f)).rounded_full().bg(hsla(active))))
-        .when(f < 1.0, |d| {
-            d.child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .when(f > 0.0, |d| d.ml(px(4.0)))
-                    .rounded_full()
-                    .bg(hsla(track))
-                    .flex()
-                    .justify_end()
-                    .child(div().size(px(4.0)).rounded_full().bg(hsla(active))),
-            )
-        })
+/// stop dot. `h`: how thick it is.
+pub fn progress(pct: u8, h: f32, active: Color, track: Color) -> impl IntoElement {
+    div().h(px(h)).w_full().flex().items_center().with_spring(
+        "progress",
+        motion::to(motion::EFFECTS, pct.min(100) as f32 / 100.0),
+        move |d, f| {
+            d.when(f > 0.0, |d| d.child(div().h_full().flex_basis(gpui::relative(f)).rounded_full().bg(hsla(active))))
+                .when(f < 1.0, |d| {
+                    d.child(
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .when(f > 0.0, |d| d.ml(px(4.0)))
+                            .rounded_full()
+                            .bg(hsla(track))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .pr(px((h - 4.0) / 2.0))
+                            .child(div().size(px(4.0)).rounded_full().bg(hsla(active))),
+                    )
+                })
+        },
+    )
 }
 
 /// Material 3's slider: a thick track split by a narrow handle, a stop dot at
 /// the end, and optionally an icon inside the track. Drag it, click it, roll the
 /// wheel over it, or focus it and use the arrow keys.
 fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
-    const INNER: f32 = 2.0;
-    const SPACE: f32 = 6.0;
-    const RING_W: f32 = 14.0;
-    let (w, h) = (SLIDER_W, s.size.handle());
-    let (th, ro) = (s.size.track(), s.size.radius());
-    let ty = (h - th) / 2.0;
-    let (active, inactive, handle) = if s.enabled {
-        (t.primary, t.secondary_container, t.primary)
-    } else {
-        (with_alpha(t.on_surface, DIM), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
-    };
+    let t = *t;
     // While it is dragged, the handle is where the pointer is; synced ones move along.
     let drag = flyout::dragging().filter(|d| d.setting == s.setting && (d.mon == s.mon || s.synced));
     let frac = s.value.map(|v| drag.map_or(value_pos(v, s.range), |d| d.at));
     let dragging = drag.is_some_and(|d| d.mon == s.mon);
     let focus = tab.handle.clone();
-    let mut el = div().id(id).relative().w(px(w)).h(px(h)).flex_shrink_0();
-    let track = |x0: f32, x1: f32| div().absolute().top(px(ty)).left(px(x0)).w(px((x1 - x0).max(0.0))).h(px(th));
-    match frac.map(|f| HANDLE_W / 2.0 + f * (w - HANDLE_W)) {
-        None => el = el.child(track(0.0, w).rounded(px(ro)).bg(hsla(inactive))),
-        Some(hx) => {
-            let a_end = hx - HANDLE_W / 2.0 - SPACE;
-            let i_start = hx + HANDLE_W / 2.0 + SPACE;
-            if a_end > 0.0 {
-                el = el
-                    .child(track(0.0, a_end).rounded_l(px(ro)).rounded_r(px(INNER.min(a_end / 2.0))).bg(hsla(active)));
-            }
-            if i_start < w {
-                el = el.child(track(i_start, w).rounded_l(px(INNER)).rounded_r(px(ro)).bg(hsla(inactive)));
-                if w - i_start > th * 1.5 {
-                    el = el.child(
-                        div()
-                            .absolute()
-                            .left(px(w - th / 2.0 - 2.0))
-                            .top(px(h / 2.0 - 2.0))
-                            .size(px(4.0))
-                            .rounded_full()
-                            .bg(hsla(active)),
-                    );
-                }
-            }
-            // The handle takes the keyboard focus, so the ring goes around it. Its keys
-            // reach the slider's handler below.
-            let hw = if dragging { 2.0 } else { HANDLE_W };
-            let mut knob = div()
-                .id("handle")
-                .absolute()
-                .left(px(hx - RING_W / 2.0))
-                .top(px(-3.0))
-                .w(px(RING_W))
-                .h(px(h + 6.0))
-                .flex()
-                .justify_center()
-                .items_center()
-                .rounded(px(RING_W / 2.0))
-                .border_2()
-                .border_color(gpui::transparent_black())
-                .child(div().w(px(hw)).h(px(h)).rounded(px(hw / 2.0)).bg(hsla(handle)));
-            if s.enabled {
-                let ring = t.secondary;
-                knob = tab.apply(knob).focus_visible(move |st| st.border_color(hsla(ring)));
-            }
-            el = el.child(knob);
-            if let Some(g) = s.icon {
-                let room = 24.0 + 16.0;
-                let (on_active, on_inactive) = if s.enabled {
-                    (t.on_primary, t.on_secondary_container)
-                } else {
-                    (with_alpha(t.card, 0.9), with_alpha(t.on_surface, DIM))
-                };
-                let at = |x: f32, c: Color| icon(g, 20.0, 24.0, c).absolute().left(px(x)).top(px(h / 2.0 - 12.0));
-                if a_end >= room {
-                    el = el.child(at(8.0, on_active));
-                } else if w - i_start >= room + th {
-                    el = el.child(at(i_start + 8.0, on_inactive));
-                }
-            }
+    let el = div().id(id).relative().w(px(SLIDER_W)).h(px(s.size.handle())).flex_shrink_0();
+    let el = match frac {
+        None => {
+            el.child(slider_track(&s, 0.0, SLIDER_W).rounded(px(s.size.radius())).bg(hsla(slider_colors(&t, &s).1)))
         }
-    }
+        Some(f) => {
+            // It glides to a click or a new value, but never lags behind the pointer.
+            let follow =
+                if drag.is_some_and(|d| d.moved) { SpringPlayback::Completed } else { SpringPlayback::Running };
+            let glide = motion::to(motion::EFFECTS, f).playback(follow);
+            el.child(div().size_full().relative().with_spring("value", glide, move |d, f| {
+                d.children(slider_parts(&t, &s, f.clamp(0.0, 1.0), dragging, tab))
+            }))
+        }
+    };
     if !s.enabled {
         return el;
     }
@@ -1126,6 +1082,86 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
             cx.stop_propagation();
         }
     })
+}
+
+/// The part of a slider's track from `x0` to `x1`.
+fn slider_track(s: &Slider, x0: f32, x1: f32) -> Div {
+    let (h, th) = (s.size.handle(), s.size.track());
+    div().absolute().top(px((h - th) / 2.0)).left(px(x0)).w(px((x1 - x0).max(0.0))).h(px(th))
+}
+
+/// Of the active and the inactive part.
+fn slider_colors(t: &Theme, s: &Slider) -> (Color, Color) {
+    if s.enabled {
+        (t.primary, t.secondary_container)
+    } else {
+        (with_alpha(t.on_surface, DIM), with_alpha(t.on_surface, DIM_FILL))
+    }
+}
+
+/// What a slider is made of, with its handle at `f` (0 to 1).
+fn slider_parts(t: &Theme, s: &Slider, f: f32, dragging: bool, tab: Tab) -> Vec<AnyElement> {
+    const INNER: f32 = 2.0;
+    const SPACE: f32 = 6.0;
+    const RING_W: f32 = 14.0;
+    let (w, h) = (SLIDER_W, s.size.handle());
+    let (th, ro) = (s.size.track(), s.size.radius());
+    let (active, inactive) = slider_colors(t, s);
+    let mut parts = Vec::new();
+    let hx = HANDLE_W / 2.0 + f * (w - HANDLE_W);
+    let a_end = hx - HANDLE_W / 2.0 - SPACE;
+    let i_start = hx + HANDLE_W / 2.0 + SPACE;
+    if a_end > 0.0 {
+        let track = slider_track(s, 0.0, a_end).rounded_l(px(ro)).rounded_r(px(INNER.min(a_end / 2.0)));
+        parts.push(track.bg(hsla(active)).into_any_element());
+    }
+    if i_start < w {
+        let track = slider_track(s, i_start, w).rounded_l(px(INNER)).rounded_r(px(ro));
+        parts.push(track.bg(hsla(inactive)).into_any_element());
+        if w - i_start > th * 1.5 {
+            let dot = div().absolute().left(px(w - th / 2.0 - 2.0)).top(px(h / 2.0 - 2.0)).size(px(4.0));
+            parts.push(dot.rounded_full().bg(hsla(active)).into_any_element());
+        }
+    }
+    // The handle takes the keyboard focus, so the ring goes around it. Its keys
+    // reach the slider's handler.
+    let mut knob = div()
+        .id("handle")
+        .absolute()
+        .left(px(hx - RING_W / 2.0))
+        .top(px(-3.0))
+        .w(px(RING_W))
+        .h(px(h + 6.0))
+        .flex()
+        .justify_center()
+        .items_center()
+        .rounded(px(RING_W / 2.0))
+        .border_2()
+        .border_color(gpui::transparent_black())
+        .child(div().h(px(h)).bg(hsla(active)).with_spring("grip", motion::to(motion::FAST, dragging), |d, held| {
+            let w = mix(HANDLE_W, 2.0, held.0);
+            d.w(px(w)).rounded(px(w / 2.0))
+        }));
+    if s.enabled {
+        let ring = t.secondary;
+        knob = tab.apply(knob).focus_visible(move |st| st.border_color(hsla(ring)));
+    }
+    parts.push(knob.into_any_element());
+    if let Some(g) = s.icon {
+        let room = 24.0 + 16.0;
+        let (on_active, on_inactive) = if s.enabled {
+            (t.on_primary, t.on_secondary_container)
+        } else {
+            (with_alpha(t.card, 0.9), with_alpha(t.on_surface, DIM))
+        };
+        let at = |x: f32, c: Color| icon(g, 20.0, 24.0, c).absolute().left(px(x)).top(px(h / 2.0 - 12.0));
+        if a_end >= room {
+            parts.push(at(8.0, on_active).into_any_element());
+        } else if w - i_start >= room + th {
+            parts.push(at(i_start + 8.0, on_inactive).into_any_element());
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
