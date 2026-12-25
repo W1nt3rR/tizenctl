@@ -52,6 +52,8 @@ const TIMER_UPDATE: usize = 4;
 const TIMER_DISPLAYS: usize = 5;
 /// One-shot: the tray icon's tooltip is out of date.
 const TIMER_TOOLTIP: usize = 6;
+/// One-shot: the main page shows the version again, see [`Updater::show_version`].
+pub const TIMER_VERSION: usize = 7;
 /// How long after a change that is. Telling the taskbar takes a while, too long to do
 /// at every step of a slider.
 const TOOLTIP_DELAY_MS: u32 = 200;
@@ -1872,6 +1874,12 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP);
                     }
                     app.write_tooltip();
+                }
+                TIMER_VERSION => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_VERSION);
+                    }
+                    app.updater.show_version(app);
                 }
                 TIMER_UPDATE => {
                     unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::TICK_MS, None) };

@@ -13,15 +13,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tizen_core::update::{self, Prepared, Release, Version};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SetTimer};
 
-use crate::app::{App, BalloonAction};
+use crate::app::{App, BalloonAction, TIMER_VERSION};
 use crate::bus;
 use crate::ui::{glyph, Kind};
 
 /// The update timer first fires this long after start, then every `TICK_MS`.
 pub const FIRST_TICK_MS: u32 = 60_000;
 pub const TICK_MS: u32 = 60 * 60_000;
+/// How long the main page says "Up to date" before it shows the version again.
+const UP_TO_DATE_MS: u32 = 3_000;
 /// Time between automatic checks.
 const EVERY: Duration = Duration::from_secs(12 * 3600);
 
@@ -88,7 +90,7 @@ pub struct Updater {
     failed: RefCell<Option<String>>,
     /// Why the last check from the panel failed. Forgotten when the panel closes.
     check_failed: RefCell<Option<String>>,
-    /// The last check from the panel found nothing newer. Forgotten then, too.
+    /// The last check from the panel found nothing newer, a moment ago.
     checked: Cell<bool>,
     /// The release channel changed during a check or an update: what that finds is
     /// for the old one, so look again once it is over.
@@ -238,7 +240,10 @@ impl Updater {
                 } else {
                     log!("update check: up to date ({current}; latest release {v})");
                     *self.available.borrow_mut() = None;
-                    self.checked.set(watching);
+                    if watching {
+                        self.checked.set(true);
+                        unsafe { SetTimer(Some(app.hwnd), TIMER_VERSION, UP_TO_DATE_MS, None) };
+                    }
                     if manual && !watching {
                         app.notify(
                             "tizenctl is up to date",
@@ -325,6 +330,13 @@ impl Updater {
     pub fn dismiss(&self) {
         *self.check_failed.borrow_mut() = None;
         self.checked.set(false);
+    }
+
+    /// "Up to date" has been there long enough.
+    pub fn show_version(&self, app: &App) {
+        if self.checked.replace(false) {
+            app.flyout.invalidate();
+        }
     }
 
     pub fn check_failed(&self) -> bool {
