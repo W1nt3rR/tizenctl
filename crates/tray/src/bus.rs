@@ -1,5 +1,5 @@
 //! Results from background threads (the monitor workers, rediscovery, the look
-//! for DDC/CI displays, update checks and downloads), delivered to the app on the UI thread by a GPUI task,
+//! for displays, update checks and downloads), delivered to the app on the UI thread by a GPUI task,
 //! between GPUI updates.
 
 use std::sync::OnceLock;

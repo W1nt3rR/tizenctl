@@ -21,13 +21,13 @@ pub struct Config {
     #[serde(rename = "monitor")]
     pub monitors: Vec<Monitor>,
     pub schedule: Schedule,
-    /// Names for DDC/CI monitors, and which to hide. They are found by themselves;
+    /// Names for DDC/CI monitors and laptop screens, and which to hide. They are found by themselves;
     /// these entries are optional.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ddc: Vec<DdcEntry>,
 }
 
-/// Settings for one DDC/CI monitor, by the id `tizenctl list` shows.
+/// Settings for one DDC/CI monitor or laptop screen, by the id `tizenctl list` shows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct DdcEntry {
@@ -406,10 +406,10 @@ const HEADER: &str = "\
 # Schedule entries:  [[schedule.entry]]  at = \"07:30\" | \"sunrise\" | \"sunset-30m\" | \"sunrise+1h\"
 #                    backlight = 0..50   monitors = [\"Left\"] (optional, default all)
 # sunrise/sunset need general.latitude and general.longitude.
-# step and schedule backlight are on Samsung's 0-50 scale; DDC/CI monitors get the
+# step and schedule backlight are on Samsung's 0-50 scale; other monitors get the
 # same fraction of their own scale (backlight = 25 is half brightness on both).
 #
-# DDC/CI monitors are found by themselves. To rename or hide one, add
+# DDC/CI monitors and laptop screens are found by themselves. To rename or hide one, add
 #   [[ddc]]  id = \"...\" (from `tizenctl list`)  name = \"Desk\"  hide = true
 ";
 

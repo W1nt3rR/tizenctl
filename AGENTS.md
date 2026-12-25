@@ -3,7 +3,7 @@
 Guide for coding agents (and people) working on **tizenctl**. It controls the real
 backlight and picture settings of Samsung Tizen smart monitors (Odyssey G70D) from Windows,
 using Samsung's local "IP Control" JSON-RPC API. Monitors like these ignore DDC/CI. Every
-other monitor is controlled over DDC/CI.
+other monitor is controlled over DDC/CI, and a laptop's own screen through WMI.
 User-facing docs are in [README.md](README.md); this file holds the rules and the map.
 
 ## Commands
@@ -27,10 +27,13 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - **Looking at the panel without monitors** (debug builds only):
   - `TIZENCTL_TRAY_DEMO=1` gives the configured monitors sample values and starts no
     workers for them. The first two are on, the third is offline and the fourth is not
-    paired. It also adds "Demo DDC", a pretend DDC/CI monitor (`ddc::FakeDisplay`) with a
-    real worker, and doesn't look for real DDC/CI monitors.
+    paired. It also adds "Demo DDC" and "Laptop screen" (`ddc::FakeDisplay`) with real
+    workers, and doesn't look for real ones. `[[ddc]]` entries with the ids `DEMO` and
+    `LAPTOP` rename or hide them.
   - There is no DDC/CI monitor on the development PC (the G70Ds refuse it), so DDC/CI
-    changes are tested against `FakeDisplay` and the demo, then released as a beta.
+    changes are tested against `FakeDisplay` and the demo, then released as a beta. It is a
+    laptop, so its own screen can be tested, but only with the lid open: Windows leaves the
+    screen out of the display configuration otherwise.
   - `TIZENCTL_TRAY_THEME=light|dark` and `TIZENCTL_TRAY_SEED=RRGGBB` override the Windows
     mode and accent colour.
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
@@ -48,7 +51,7 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 |---|---|
 | [crates/levels](crates/levels/src/lib.rs) | `add`/`clamp`/`step` arithmetic for setting values. No dependencies, formally verified (see below). |
 | [crates/core](crates/core/src/lib.rs) | Library `tizen_core`, used by both executables. |
-| [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input, vcp… [mon.rs](crates/cli/src/mon.rs) puts Samsung and DDC/CI monitors behind one type. |
+| [crates/cli/src/main.rs](crates/cli/src/main.rs) | `tizenctl.exe` (clap): setup, pair, discover, probe, status, get/set, power, input, vcp… [mon.rs](crates/cli/src/mon.rs) puts Samsung and DDC/CI monitors and laptop screens behind one type. |
 | [crates/tray/src](crates/tray/src/main.rs) | `tizenctl-tray.exe`: a Win32 app (tray icon, hotkeys, power events) whose panel and indicator are [GPUI](https://gpui.rs) windows. |
 | [installer/tizenctl.iss](installer/tizenctl.iss) | Inno Setup installer script. |
 | [.github/workflows/build.yml](.github/workflows/build.yml) | Windows test/build, and the release on `v*` tags. |
@@ -75,6 +78,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 - `probe.rs`: capability checks. `pending.rs`: latest-wins coalescing of requests.
 - `ddc.rs`: DDC/CI monitors through dxva2: finding and naming them, VCP reads and writes
   (retried, 50 ms apart, under a per-display lock), the `Vcp` trait and `FakeDisplay`.
+- `panel.rs`: a laptop's own screen, through WMI (`WmiMonitorBrightness`): a `Vcp` display
+  that only has brightness. `ddc::displays` finds it.
 - `mccs.rs`: the VCP codes tizenctl uses and the names of their values, and the
   capabilities-string parser.
 - `autostart.rs`: the HKCU Run key. `registry.rs`: reading registry strings.
@@ -89,7 +94,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
   `Action` (everything the menu and the panel can do) and the short right-click menu.
 - `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
   text.
-- `worker.rs`: one thread per monitor: `run` for IP Control, `run_ddc` for DDC/CI.
+- `worker.rs`: one thread per monitor: `run` for IP Control, `run_ddc` for DDC/CI and
+  laptop screens.
 - `bus.rs`: results from background threads (workers, rediscovery, updates), delivered
   to the app on the UI thread.
 - `flyout.rs`: the panel window (GPUI): the `Cmd` channel between the app and GPUI,
@@ -184,6 +190,9 @@ Code rules:
   range per setting (`MonState::range`). The config's `step` and schedule values are on
   the Samsung 0–50 scale and are converted with `settings::scale`/`scale_step`, as are
   synced sliders. Never compare or copy raw values between monitors.
+- **Laptop screens** (`Link::Panel`) only have brightness. Anything else returns
+  `Error::Unsupported`, and a CLI command for all monitors skips them then. WMI calls a
+  screen active with the lid closed, so only list those in the display configuration too.
 - **DDC/CI displays** are found by `ddc::displays` (the tray in the background, the CLI
   with `quick` set) and named from their EDID, or from `[[ddc]]` in the config. Leave them
   out of following the PC's power: Windows already blanks them.

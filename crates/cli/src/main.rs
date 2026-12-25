@@ -1,5 +1,5 @@
 //! tizenctl: command-line control of monitors' real backlight and settings: Samsung
-//! Tizen monitors over IP Control, others over DDC/CI.
+//! Tizen monitors over IP Control, others over DDC/CI, and a laptop's own screen.
 
 mod mon;
 
@@ -11,7 +11,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 use tizen_core::config::{self, Config, Monitor};
-use tizen_core::ddc::{self, Vcp};
+use tizen_core::ddc::{self, Link, Vcp};
 use tizen_core::device::{Device, DEFAULT_PORT};
 use tizen_core::discovery::{self, Sweep};
 use tizen_core::mccs::{self, Caps};
@@ -19,14 +19,14 @@ use tizen_core::power::{self, WakeOutcome};
 use tizen_core::update::{self, Prepared, Version};
 use tizen_core::{autostart, probe, Channel, Choice, Error, Setting};
 
-use mon::{level_text, Mon};
+use mon::{level_text, only_brightness, Mon};
 
 #[derive(Parser)]
 #[command(
     name = "tizenctl",
     version,
-    about = "Real backlight control for Samsung Tizen smart monitors (Odyssey G70D and relatives) and DDC/CI monitors",
-    after_help = "Examples:\n  tizenctl setup                 find, name and pair your Samsung monitors\n  tizenctl list                  every monitor, DDC/CI ones too\n  tizenctl b 60%                 brightness to 60% on all monitors\n  tizenctl b 30                  brightness 30 on each monitor's own scale (Samsung 0-50)\n  tizenctl -m Left b +5          brighter on one monitor\n  tizenctl status                everything at a glance\n  tizenctl set contrast 40\n  tizenctl power off"
+    about = "Real backlight control for Samsung Tizen smart monitors (Odyssey G70D and relatives), DDC/CI monitors and laptop screens",
+    after_help = "Examples:\n  tizenctl setup                 find, name and pair your Samsung monitors\n  tizenctl list                  every monitor, DDC/CI ones and laptop screens too\n  tizenctl b 60%                 brightness to 60% on all monitors\n  tizenctl b 30                  brightness 30 on each monitor's own scale (Samsung 0-50)\n  tizenctl -m Left b +5          brighter on one monitor\n  tizenctl status                everything at a glance\n  tizenctl set contrast 40\n  tizenctl power off"
 )]
 struct Cli {
     /// Monitor name(s) to act on (repeat or comma-separate). Default: all.
@@ -42,14 +42,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Get or set brightness: the real backlight, 0-50 on Samsung monitors and the
-    /// monitor's own scale (usually 0-100) over DDC/CI. Value: 30, 60%, +3 or -3.
+    /// monitor's own scale (usually 0-100) on others. Value: 30, 60%, +3 or -3.
     #[command(visible_alias = "b")]
     Brightness {
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
     },
     /// Brightness up by STEP on the 0-50 scale (default from config, 3); DDC/CI
-    /// monitors move by the same fraction of theirs.
+    /// monitors and laptop screens move by the same fraction of theirs.
     Up { step: Option<i64> },
     /// Brightness down by STEP (see `up`).
     Down { step: Option<i64> },
@@ -109,7 +109,8 @@ enum Cmd {
     Remove { name: String },
     /// Pair (or re-pair) monitors. Press Allow on the monitor when asked.
     Pair,
-    /// List monitors: configured Samsung ones and DDC/CI ones found on this PC.
+    /// List monitors: configured Samsung ones, and the DDC/CI ones and laptop screen
+    /// found on this PC.
     List,
     /// Show which controls each monitor answers. --modes also finds the accepted
     /// picture modes and colour tones (the picture changes briefly) and saves them.
@@ -212,7 +213,7 @@ fn run(cli: &Cli) -> R<bool> {
             let all = m.read_all()?;
             let text = all
                 .iter()
-                .map(|(s, v, r)| if m.is_ddc() { format!("{s} {v}/{}", r.1) } else { format!("{s} {v}") })
+                .map(|(s, v, r)| if m.own_scale() { format!("{s} {v}/{}", r.1) } else { format!("{s} {v}") })
                 .collect::<Vec<_>>()
                 .join(", ");
             let obj: Map<String, Value> = all.iter().map(|(s, v, _)| (s.name().to_string(), json!(v))).collect();
@@ -253,6 +254,7 @@ fn run(cli: &Cli) -> R<bool> {
             each(cli, &cfg, move |m| match m {
                 Mon::Tizen(_, d) => d.call(&method, params.clone()).map(|v| Out::new(v.to_string(), v)),
                 Mon::Ddc(_) => Err(Error::Unsupported("`raw` is for Samsung monitors; use `tizenctl vcp`".into())),
+                Mon::Panel(_) => Err(only_brightness()),
             })
         }
         Cmd::Vcp { code, value } => vcp_cmd(cli, &cfg, code, *value),
@@ -286,7 +288,7 @@ fn run(cli: &Cli) -> R<bool> {
                     .monitors
                     .iter()
                     .map(|m| json!({"name": m.name, "kind": "tizen", "host": m.host, "paired": m.is_paired(), "model": m.model, "mac": m.mac}))
-                    .chain(displays.iter().map(|d| json!({"name": d.info.name, "kind": "ddc", "id": d.info.id, "model": d.info.model})))
+                    .chain(displays.iter().map(|d| json!({"name": d.info.name, "kind": link_name(d).1, "id": d.info.id, "model": d.info.model})))
                     .collect();
                 println!("{}", Value::Array(v));
             } else if cfg.monitors.is_empty() && displays.is_empty() {
@@ -310,7 +312,7 @@ fn run(cli: &Cli) -> R<bool> {
                     );
                 }
                 for d in &displays {
-                    println!("{:<width$} {:<16} {:<16} id {}", d.info.name, "DDC/CI", d.info.model, d.info.id);
+                    println!("{:<width$} {:<16} {:<16} id {}", d.info.name, link_name(d).0, d.info.model, d.info.id);
                 }
             }
             Ok(true)
@@ -325,22 +327,40 @@ fn run(cli: &Cli) -> R<bool> {
     }
 }
 
+/// How a display is reached, for people and for JSON.
+fn link_name(d: &ddc::Display) -> (&'static str, &'static str) {
+    match d.info.link {
+        Link::Ddc => ("DDC/CI", "ddc"),
+        Link::Panel => ("built in", "laptop"),
+    }
+}
+
 /// Runs `f` on every selected monitor in parallel, prints results in order:
-/// Samsung monitors as configured, then DDC/CI ones.
+/// Samsung monitors as configured, then DDC/CI ones and a laptop's own screen.
+///
+/// A laptop screen only has brightness. A command for all monitors skips it when it
+/// can't do it, so that `tizenctl set contrast 40` doesn't fail on every laptop.
 fn each<F>(cli: &Cli, cfg: &Config, f: F) -> R<bool>
 where
     F: Fn(&Mon) -> R<Out> + Sync,
 {
     let mons = mon::select(cfg, &cli.monitors)?;
+    let others = mons.iter().any(|(_, m)| !m.as_ref().is_ok_and(Mon::is_panel));
+    let skippable = others && mon::all_meant(&cli.monitors);
     let results: Vec<(String, R<Out>)> = std::thread::scope(|s| {
         let handles: Vec<_> = mons
             .into_iter()
             .map(|(name, m)| {
                 let f = &f;
-                s.spawn(move || (name, m.and_then(|m| f(&m))))
+                s.spawn(move || {
+                    let panel = m.as_ref().is_ok_and(Mon::is_panel);
+                    let r = m.and_then(|m| f(&m));
+                    let skip = skippable && panel && matches!(r, Err(Error::Unsupported(_)));
+                    (!skip).then_some((name, r))
+                })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
+        handles.into_iter().filter_map(|h| h.join().expect("worker panicked")).collect()
     });
     let ok = results.iter().all(|(_, r)| r.is_ok());
     if cli.json {
@@ -376,18 +396,18 @@ fn explain(e: &Error) -> String {
 }
 
 fn get_setting(cli: &Cli, cfg: &Config, s: Setting) -> R<bool> {
-    each(cli, cfg, move |m| m.get(s).map(|(v, r)| Out::new(level_text(s, v, r, m.is_ddc()), json!(v))))
+    each(cli, cfg, move |m| m.get(s).map(|(v, r)| Out::new(level_text(s, v, r, m.own_scale()), json!(v))))
 }
 
 fn set_setting(cli: &Cli, cfg: &Config, s: Setting, value: &str) -> R<bool> {
     // Checked once up front, so a typo isn't reported once per monitor.
     tizen_core::Target::parse(value, s.range()).map_err(Error::Other)?;
-    each(cli, cfg, move |m| m.apply(s, value).map(|(v, r)| Out::new(level_text(s, v, r, m.is_ddc()), json!(v))))
+    each(cli, cfg, move |m| m.apply(s, value).map(|(v, r)| Out::new(level_text(s, v, r, m.own_scale()), json!(v))))
 }
 
 fn step_backlight(cli: &Cli, cfg: &Config, delta: i64) -> R<bool> {
     each(cli, cfg, move |m| {
-        m.step(delta).map(|(v, r)| Out::new(level_text(Setting::Backlight, v, r, m.is_ddc()), json!(v)))
+        m.step(delta).map(|(v, r)| Out::new(level_text(Setting::Backlight, v, r, m.own_scale()), json!(v)))
     })
 }
 
@@ -395,6 +415,11 @@ fn status(m: &Mon) -> R<Out> {
     match m {
         Mon::Tizen(m, d) => tizen_status(m, d),
         Mon::Ddc(_) => ddc_status(m),
+        Mon::Panel(d) => {
+            let (v, r) = m.get(Setting::Backlight)?;
+            let text = format!("built in {}  {}", d.info.model, level_text(Setting::Backlight, v, r, true));
+            Ok(Out::new(text, json!({ Setting::Backlight.name(): {"value": v, "max": r.1} })))
+        }
     }
 }
 
@@ -477,6 +502,7 @@ fn power_cmd(cli: &Cli, cfg: &Config, a: PowerAction) -> R<bool> {
         let (m, d) = match m {
             Mon::Tizen(m, d) => (*m, d),
             Mon::Ddc(_) => return ddc_power(m, a),
+            Mon::Panel(_) => return Err(only_brightness()),
         };
         match a {
         PowerAction::Status => match d.get_choice(Choice::Power) {
@@ -539,8 +565,10 @@ fn vcp_cmd(cli: &Cli, cfg: &Config, code: &str, value: Option<u32>) -> R<bool> {
         )));
     }
     each(cli, cfg, move |m| {
-        let Mon::Ddc(d) = m else {
-            return Err(Error::Unsupported("not a DDC/CI monitor".into()));
+        let d = match m {
+            Mon::Ddc(d) => d,
+            Mon::Tizen(..) => return Err(Error::Unsupported("not a DDC/CI monitor".into())),
+            Mon::Panel(_) => return Err(Error::Unsupported("a laptop screen has no DDC/CI; use `tizenctl b`".into())),
         };
         if let Some(v) = value {
             d.set(code, v)?;
@@ -852,7 +880,7 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
     let mut displays = Vec::new();
     for (name, m) in mon::select(cfg, &cli.monitors)? {
         match m {
-            Ok(Mon::Ddc(d)) => displays.push(d),
+            Ok(Mon::Ddc(d) | Mon::Panel(d)) => displays.push(d),
             _ => names.push(name),
         }
     }
@@ -954,9 +982,9 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
     for d in displays {
         let name = d.info.name.clone();
         if !cli.json {
-            println!("== {name} (DDC/CI {}, id {})", d.info.model, d.info.id);
+            println!("== {name} ({} {}, id {})", link_name(&d).0, d.info.model, d.info.id);
         }
-        let m = Mon::Ddc(d);
+        let m = Mon::from(d);
         match m.caps() {
             Ok(caps) => {
                 let entry = probe_ddc(&m, &caps, cli.json);
@@ -970,7 +998,7 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
                 report.insert(name, json!({"error": e.to_string()}));
             }
         }
-        if modes && !cli.json {
+        if modes && !cli.json && !m.is_panel() {
             println!("  (--modes is for Samsung monitors: DDC/CI monitors list their modes themselves)");
         }
     }
@@ -980,14 +1008,17 @@ fn probe_cmd(cli: &Cli, cfg: &mut Config, modes: bool) -> R<bool> {
     Ok(all_ok)
 }
 
-/// Prints what a DDC/CI monitor says it has, with the current values.
+/// Prints what a DDC/CI monitor (or a laptop screen) says it has, with the current
+/// values.
 fn probe_ddc(m: &Mon, caps: &Caps, quiet: bool) -> Map<String, Value> {
-    let Mon::Ddc(d) = m else { unreachable!("only for DDC/CI monitors") };
+    let (Mon::Ddc(d) | Mon::Panel(d)) = m else { unreachable!("not for Samsung monitors") };
     let mut entry = Map::new();
-    entry.insert("model".into(), json!(caps.model));
-    entry.insert("mccsVersion".into(), json!(caps.mccs_version));
-    if !quiet {
-        println!("  model {}, MCCS {}", caps.model, caps.mccs_version);
+    if !m.is_panel() {
+        entry.insert("model".into(), json!(caps.model));
+        entry.insert("mccsVersion".into(), json!(caps.mccs_version));
+        if !quiet {
+            println!("  model {}, MCCS {}", caps.model, caps.mccs_version);
+        }
     }
     let mut other = Vec::new();
     for (&code, values) in &caps.vcp {

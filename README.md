@@ -5,7 +5,7 @@
 
 # tizenctl
 
-**Real backlight control for Samsung Tizen smart monitors, and for DDC/CI monitors, from Windows.**
+**Real backlight control for Samsung Tizen smart monitors, DDC/CI monitors and laptop screens, from Windows.**
 
 [![Build](https://github.com/W1nt3rR/tizenctl/actions/workflows/build.yml/badge.svg)](https://github.com/W1nt3rR/tizenctl/actions/workflows/build.yml)
 [![Verify](https://github.com/W1nt3rR/tizenctl/actions/workflows/verify.yml/badge.svg)](#formal-verification)
@@ -38,8 +38,8 @@ monitors do run Samsung's local **IP Control** service, though, which reads and 
 monitor's own **Brightness** setting (the real backlight) on the same 0–50 scale as its
 on-screen menu. tizenctl uses that.
 
-Other monitors are controlled over **DDC/CI**, so one app handles every monitor on your
-desk, Samsung or not.
+Other monitors are controlled over **DDC/CI**, and a laptop's own screen through Windows,
+so one app handles every screen on your desk, Samsung or not.
 
 ## Features
 
@@ -54,6 +54,8 @@ desk, Samsung or not.
 - **DDC/CI monitors too:** monitors that answer DDC/CI show up by themselves, with whatever
   they offer: brightness, contrast, colour gains, colour presets, display modes, input,
   volume and power (see [DDC/CI monitors](#ddcci-monitors)).
+- **Your laptop's own screen:** its brightness sits next to the others and follows the same
+  sync, hotkeys and schedule (see [Laptop screens](#laptop-screens)).
 - **Follows your PC:** the monitors turn off when it sleeps and on when you wake it.
 - **A command-line tool** for scripts, AutoHotkey, Stream Deck and the like, with JSON
   output.
@@ -155,6 +157,7 @@ page.
   - **Power:** turn it on, off or restart it, and pair it again.
   - A DDC/CI monitor's page shows what that monitor offers instead (see
     [DDC/CI monitors](#ddcci-monitors)).
+  - A laptop's own screen has no page: brightness is all it has.
 - **Settings** (the gear):
   - start with Windows, the schedule, and turning the monitors off and on with the PC;
   - all monitors on or off;
@@ -166,7 +169,7 @@ X and restart** when an update is waiting.
 
 | Keys | What they do |
 | --- | --- |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Brightness up or down by 3 (of 50, or the same share of a DDC/CI monitor's scale) on every monitor, from anywhere. Hold to keep going. |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Brightness up or down by 3 (of 50, or the same share of another monitor's scale) on every monitor, from anywhere. Hold to keep going. |
 | <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>PgUp</kbd> <kbd>PgDn</kbd> | In the panel: brightness up or down by 1, or by the step. |
 | <kbd>Tab</kbd>, then <kbd>Enter</kbd> or <kbd>Space</kbd> | Move between controls, and use one. The arrow keys move a focused slider. |
 | <kbd>Esc</kbd> | Go back, or close the panel. |
@@ -195,7 +198,7 @@ tizenctl vcp 10 [value]        read any DDC/CI VCP code (hex), or write one tize
 
 tizenctl discover [--scan]     list Samsung devices on the network
 tizenctl setup | pair | add NAME IP | remove NAME   Samsung monitors
-tizenctl list | probe [--modes]                     every monitor, DDC/CI ones too
+tizenctl list | probe [--modes]                     every monitor, DDC/CI ones and laptop screens too
 tizenctl autostart on|off
 tizenctl update [--check]      install the newest release (see Updates)
 ```
@@ -241,7 +244,7 @@ at = "23:00"
 backlight = 10
 monitors = ["Left"]               # optional; the default is every monitor
 
-[[ddc]]                           # optional: rename or hide a DDC/CI monitor
+[[ddc]]                           # optional: rename or hide a DDC/CI monitor or laptop screen
 id = "DEL41B8#5&1a2b3c&0&UID4353" # from `tizenctl list`
 name = "Desk"
 hide = false
@@ -250,7 +253,7 @@ hide = false
 - The `[[monitor]]` entries are written by `setup` and `pair`. Each access token is
   encrypted with Windows DPAPI, so it only works for your Windows account on this PC.
 - Monitor names may use letters, digits, spaces, `-` and `_`. `all` is reserved.
-- `step` and the schedule's `backlight` are on Samsung's 0–50 scale. A DDC/CI monitor gets
+- `step` and the schedule's `backlight` are on Samsung's 0–50 scale. Any other monitor gets
   the same share of its own scale, so `backlight = 25` is half brightness on every monitor.
 - If the file has an error, the tray app keeps running on what it last loaded and never
   overwrites the file. Fix the error and it reloads.
@@ -285,9 +288,21 @@ monitors, and the command line includes them in `list`, `status` and every other
 - tizenctl only writes the settings above. Codes such as factory reset are never sent.
 
 > [!NOTE]
-> If a monitor doesn't appear, turn on **DDC/CI** in its on-screen menu. Laptop screens
-> and some docks and adapters don't pass DDC/CI through. Samsung smart monitors such as the
-> Odyssey G70D ignore it; they use IP Control instead.
+> If a monitor doesn't appear, turn on **DDC/CI** in its on-screen menu. Some docks and
+> adapters don't pass DDC/CI through. Samsung smart monitors such as the Odyssey G70D ignore
+> it; they use IP Control instead.
+
+### Laptop screens
+
+A laptop's own screen doesn't answer DDC/CI, so tizenctl sets its brightness through Windows,
+like the brightness keys and Windows' own slider do. It appears by itself as **Laptop screen**
+while it is in use, and goes away while the lid is closed.
+
+- It only has **brightness**, on a 0–100 scale. Sync brightness, the hotkeys and the schedule
+  move it with the others. Commands it can't do, such as `tizenctl set contrast 40`, skip it
+  unless you name it with `-m`.
+- To rename it, or to leave it out altogether, add a [`[[ddc]]` entry](#configuration) with
+  its id from `tizenctl list`.
 
 ## Updates
 
@@ -452,7 +467,7 @@ The programs end up in `target\release\`.
 | Path | What it is |
 | --- | --- |
 | `crates/levels` | The step and clamp arithmetic for setting values, formally verified (below). |
-| `crates/core` | The library: IP Control and DDC/CI, config, discovery, schedule and updates. |
+| `crates/core` | The library: IP Control, DDC/CI and laptop screens, config, discovery, schedule and updates. |
 | `crates/cli` | The command-line tool. |
 | `crates/tray` | The tray app: Win32 for the tray icon, hotkeys and power events; [GPUI](https://gpui.rs) for the panel. |
 | `installer/tizenctl.iss` | The Inno Setup installer script. |

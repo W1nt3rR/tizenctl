@@ -1,7 +1,8 @@
 //! One background thread per monitor. Requests never overlap for a monitor
 //! (it resets overlapping connections), slider drags are coalesced latest-wins,
-//! and monitors run in parallel. Samsung monitors talk IP Control ([`run`]),
-//! others DDC/CI ([`run_ddc`]); both send the same events.
+//! and monitors run in parallel. Samsung monitors talk IP Control ([`run`]), others
+//! DDC/CI, or Windows for a laptop's own screen ([`run_ddc`]); all send the same
+//! events.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -32,7 +33,7 @@ pub enum Job {
     Reboot,
 }
 
-/// A DDC/CI display shared by its worker and the app (which keeps it across restarts).
+/// A DDC/CI display or laptop screen shared by its worker and the app (which keeps it across restarts).
 pub type SharedVcp = Arc<dyn Vcp + Sync>;
 
 #[derive(Debug, Clone, Default)]
@@ -119,7 +120,7 @@ impl Worker {
         Worker { shared, thread: Some(thread) }
     }
 
-    /// A worker for a DDC/CI display. `caps` says what it has.
+    /// A worker for a DDC/CI display or a laptop screen. `caps` says what it has.
     pub fn spawn_ddc(name: &str, vcp: SharedVcp, caps: Caps, index: usize, generation: u32) -> Worker {
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let s2 = Arc::clone(&shared);
@@ -262,7 +263,7 @@ fn run(monitor: Monitor, index: usize, generation: u32, shared: Arc<(Mutex<Share
     }
 }
 
-/// A DDC/CI display's worker. Like [`run`], but the monitor reports each setting's
+/// A DDC/CI display's (or laptop screen's) worker. Like [`run`], but the monitor reports each setting's
 /// range, has no pairing and no network, and power is a plain on/off value.
 fn run_ddc(vcp: &dyn Vcp, caps: &Caps, shared: &(Mutex<Shared>, Condvar), post: impl Fn(Event)) {
     let mut known: Known = HashMap::new();
@@ -538,11 +539,15 @@ mod tests {
     fn ddc_events(fake: &ddc::FakeDisplay, work: impl FnOnce(&mut Shared), n: usize) -> Vec<Event> {
         // From a fresh fake: `fake` may already be offline.
         let caps = Caps::parse(&ddc::FakeDisplay::new().capabilities().unwrap());
+        display_events(fake, &caps, work, n)
+    }
+
+    fn display_events(fake: &ddc::FakeDisplay, caps: &Caps, work: impl FnOnce(&mut Shared), n: usize) -> Vec<Event> {
         let shared = (Mutex::new(Shared::default()), Condvar::new());
         work(&mut shared.0.lock().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            s.spawn(|| run_ddc(fake, &caps, &shared, move |e| tx.send(e).unwrap()));
+            s.spawn(|| run_ddc(fake, caps, &shared, move |e| tx.send(e).unwrap()));
             let events: Vec<Event> = (0..n).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
             shared.0.lock().unwrap().quit = true;
             shared.1.notify_one();
@@ -586,6 +591,23 @@ mod tests {
         assert!(matches!(&events[4], Event::Error { what, .. } if what == "reboot"));
         let writes = fake.writes.lock().unwrap().clone();
         assert_eq!(writes, [(0x10, 75), (0x60, 0x11), (0x8D, 0x01), (0xD6, 0x04)]);
+    }
+
+    #[test]
+    fn a_laptop_screen_steps_and_refreshes() {
+        let fake = ddc::FakeDisplay::laptop();
+        let caps = Caps::parse(&fake.capabilities().unwrap());
+        let work = |s: &mut Shared| {
+            s.pending.push(Setting::Backlight, Target::Rel(6));
+            s.push(Job::RefreshFull);
+        };
+        let events = display_events(&fake, &caps, work, 2);
+        assert!(matches!(events[0], Event::Value(Setting::Backlight, 66)), "{events:?}");
+        let Event::Snapshot(snap) = &events[1] else { panic!("{events:?}") };
+        assert_eq!(snap.values, [(Setting::Backlight, 66)]);
+        assert_eq!(snap.ranges, [(Setting::Backlight, (0, 100))]);
+        assert_eq!(snap.power.as_deref(), Some("powerOn"));
+        assert!(snap.input.is_none() && snap.mute.is_none());
     }
 
     #[test]

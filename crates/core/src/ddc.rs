@@ -4,6 +4,8 @@
 //! a command, seconds for the capabilities string) and flaky, so reads are retried,
 //! and one display is never sent two commands at once, even from two processes.
 //! Only the codes in [`mccs::CODES`] are sent.
+//!
+//! [`displays`] also finds a laptop's own screen, which goes through [`panel`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -15,8 +17,10 @@ use windows::Win32::Devices::Display::{
     GetCapabilitiesStringLength, GetDisplayConfigBufferSizes, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, QueryDisplayConfig, SetVCPFeature,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
@@ -26,15 +30,27 @@ use crate::device::Choice;
 use crate::error::{Error, Result};
 use crate::lock::NamedLock;
 use crate::mccs::{self, Caps};
+use crate::panel::{self, Panel};
 use crate::settings::{self, Range, Setting};
 
-/// Reading and writing VCP codes: a real display, or [`FakeDisplay`].
+/// Reading and writing VCP codes: a real display, a laptop's [`Panel`], or
+/// [`FakeDisplay`].
 pub trait Vcp: Send {
     /// The current value and the maximum.
     fn get(&self, code: u8) -> Result<(u32, u32)>;
-    fn set(&self, code: u8, value: u32) -> Result<()>;
+    /// Returns the value set, which on a laptop screen is the nearest it has.
+    fn set(&self, code: u8, value: u32) -> Result<u32>;
     /// The raw capabilities string.
     fn capabilities(&self) -> Result<String>;
+}
+
+/// How a display is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// DDC/CI, over the video cable.
+    Ddc,
+    /// A laptop's own screen: Windows controls it, and it only has brightness.
+    Panel,
 }
 
 /// Who a display is: its stable id, its name in tizenctl and its model.
@@ -44,23 +60,34 @@ pub struct Info {
     pub id: String,
     /// Unique among all monitors, valid for `check_name`.
     pub name: String,
-    /// What its EDID calls it.
+    /// What its EDID calls it (for a laptop screen, often only its EDID code).
     pub model: String,
+    pub link: Link,
 }
 
-/// A DDC/CI monitor on this PC.
+/// A DDC/CI monitor on this PC, or its own screen.
 pub struct Display {
     pub info: Info,
+    port: Port,
+}
+
+enum Port {
+    Ddc(Cable),
+    Panel(Panel),
+}
+
+/// Windows' handle for a DDC/CI monitor.
+struct Cable {
     handle: HANDLE,
     /// When the last command ended: MCCS wants a pause before the next.
     last: Mutex<Option<Instant>>,
 }
 
 // The handle is only used under `last` and the cross-process lock.
-unsafe impl Send for Display {}
-unsafe impl Sync for Display {}
+unsafe impl Send for Cable {}
+unsafe impl Sync for Cable {}
 
-impl Drop for Display {
+impl Drop for Cable {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyPhysicalMonitor(self.handle);
@@ -79,9 +106,9 @@ impl Display {
     }
 
     /// Runs one command: under the display's lock, after the pause MCCS asks for.
-    fn command<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn command<T>(&self, cable: &Cable, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _lock = NamedLock::display(&self.info.id, LOCK_WAIT);
-        let mut last = self.last.lock().unwrap();
+        let mut last = cable.last.lock().unwrap();
         if let Some(wait) = last.and_then(|t| GAP.checked_sub(t.elapsed())) {
             std::thread::sleep(wait);
         }
@@ -91,9 +118,13 @@ impl Display {
     }
 
     fn get_once(&self, code: u8) -> Result<(u32, u32)> {
-        self.command(|| {
+        let cable = match &self.port {
+            Port::Ddc(c) => c,
+            Port::Panel(p) => return p.get(code),
+        };
+        self.command(cable, || {
             let (mut cur, mut max) = (0u32, 0u32);
-            let ok = unsafe { GetVCPFeatureAndVCPFeatureReply(self.handle, code, None, &mut cur, Some(&mut max)) };
+            let ok = unsafe { GetVCPFeatureAndVCPFeatureReply(cable.handle, code, None, &mut cur, Some(&mut max)) };
             if ok == 0 {
                 return Err(self.error(&format!("reading {}", mccs::code_name(code))));
             }
@@ -107,30 +138,38 @@ impl Vcp for Display {
         retry(3, || self.get_once(code))
     }
 
-    fn set(&self, code: u8, value: u32) -> Result<()> {
+    fn set(&self, code: u8, value: u32) -> Result<u32> {
+        let cable = match &self.port {
+            Port::Ddc(c) => c,
+            Port::Panel(p) => return p.set(code, value),
+        };
         if mccs::kind(code).is_none() {
             return Err(Error::Unsupported(format!("VCP code {code:02X} is not one tizenctl sends")));
         }
         // An absolute value: sending it twice does no harm.
         retry(2, || {
-            self.command(|| {
-                if unsafe { SetVCPFeature(self.handle, code, value) } == 0 {
+            self.command(cable, || {
+                if unsafe { SetVCPFeature(cable.handle, code, value) } == 0 {
                     return Err(self.error(&format!("setting {}", mccs::code_name(code))));
                 }
-                Ok(())
+                Ok(value)
             })
         })
     }
 
     fn capabilities(&self) -> Result<String> {
+        let cable = match &self.port {
+            Port::Ddc(c) => c,
+            Port::Panel(p) => return p.capabilities(),
+        };
         retry(2, || {
-            self.command(|| {
+            self.command(cable, || {
                 let mut len = 0u32;
-                if unsafe { GetCapabilitiesStringLength(self.handle, &mut len) } == 0 || len == 0 {
+                if unsafe { GetCapabilitiesStringLength(cable.handle, &mut len) } == 0 || len == 0 {
                     return Err(self.error("reading capabilities"));
                 }
                 let mut buf = vec![0u8; len as usize];
-                if unsafe { CapabilitiesRequestAndCapabilitiesReply(self.handle, &mut buf) } == 0 {
+                if unsafe { CapabilitiesRequestAndCapabilitiesReply(cable.handle, &mut buf) } == 0 {
                     return Err(self.error("reading capabilities"));
                 }
                 let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -153,20 +192,27 @@ fn retry<T>(tries: u32, mut f: impl FnMut() -> Result<T>) -> Result<T> {
 
 // ---------- finding displays ----------
 
-/// The DDC/CI monitors on this PC, named for `cfg` (hidden ones left out). A
-/// display only counts if it answers a brightness read. Displays without DDC/CI
-/// fail that at once, which is all a `quick` look tries; otherwise a failed read
-/// is tried twice more, for monitors that garble a reply now and then.
+/// The DDC/CI monitors on this PC and then its own screen, named for `cfg` (hidden
+/// ones left out). A monitor only counts if it answers a brightness read. Those
+/// without DDC/CI fail that at once, which is all a `quick` look tries; otherwise a
+/// failed read is tried twice more, for monitors that garble a reply now and then.
 pub fn displays(cfg: &Config, quick: bool) -> Vec<Display> {
-    let found = physical_monitors()
+    let targets = targets();
+    let built_in = built_in(&targets);
+    let mut found = physical_monitors(&targets)
         .into_iter()
-        .filter_map(|(handle, model, path)| {
-            let info = Info { id: path, name: model.clone(), model };
-            let d = Display { info, handle, last: Mutex::new(None) };
+        .filter_map(|(handle, model, id)| {
+            let info = Info { id, name: model.clone(), model, link: Link::Ddc };
+            let d = Display { info, port: Port::Ddc(Cable { handle, last: Mutex::new(None) }) };
+            if built_in.iter().any(|p| p.info.id == d.info.id) {
+                return None;
+            }
             let answers = if quick { d.get_once(mccs::BRIGHTNESS).is_ok() } else { d.get(mccs::BRIGHTNESS).is_ok() };
             answers.then_some(d)
         })
         .collect::<Vec<_>>();
+    // Last, so opening and closing the lid doesn't move the others.
+    found.extend(built_in);
     let infos = name_displays(found.iter().map(|d| d.info.clone()).collect(), cfg);
     found
         .into_iter()
@@ -178,9 +224,26 @@ pub fn displays(cfg: &Config, quick: bool) -> Vec<Display> {
         .collect()
 }
 
+/// The laptop's own screen, if it is on. WMI is only asked when there is one.
+fn built_in(targets: &HashMap<String, Vec<Target>>) -> Vec<Display> {
+    let internal: Vec<&Target> = targets.values().flatten().filter(|t| t.internal).collect();
+    if internal.is_empty() {
+        return Vec::new();
+    }
+    panel::panels()
+        .into_iter()
+        .filter_map(|p| {
+            let t = internal.iter().find(|t| t.id.eq_ignore_ascii_case(&p.id()))?;
+            let code = t.id.split('#').next().unwrap_or_default();
+            let model = if t.model.is_empty() { code } else { &t.model }.to_string();
+            let info = Info { id: t.id.clone(), name: String::new(), model, link: Link::Panel };
+            Some(Display { info, port: Port::Panel(p) })
+        })
+        .collect()
+}
+
 /// Physical monitors with their EDID name and a stable id.
-fn physical_monitors() -> Vec<(HANDLE, String, String)> {
-    let targets = targets();
+fn physical_monitors(targets: &HashMap<String, Vec<Target>>) -> Vec<(HANDLE, String, String)> {
     let mut out = Vec::new();
     for hmon in hmonitors() {
         let mut mi = MONITORINFOEXW::default();
@@ -201,7 +264,7 @@ fn physical_monitors() -> Vec<(HANDLE, String, String)> {
         let names = targets.get(&gdi);
         for (k, p) in phys.iter().enumerate() {
             let (model, id) = match names.and_then(|t| t.get(k)) {
-                Some((friendly, path)) => (friendly.clone(), id_from_path(path)),
+                Some(t) => (t.model.clone(), t.id.clone()),
                 None => (String::new(), String::new()),
             };
             // A packed struct: copy fields out before borrowing them.
@@ -226,10 +289,18 @@ fn hmonitors() -> Vec<HMONITOR> {
     list
 }
 
-/// For each GDI display name (`\\.\DISPLAY1`), the monitors showing it: their EDID
-/// name and device path.
-fn targets() -> HashMap<String, Vec<(String, String)>> {
-    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+/// A monitor as Windows' display configuration describes it.
+struct Target {
+    /// Its EDID name; empty for most laptop screens.
+    model: String,
+    id: String,
+    /// Built into the PC.
+    internal: bool,
+}
+
+/// For each GDI display name (`\\.\DISPLAY1`), the monitors showing it.
+fn targets() -> HashMap<String, Vec<Target>> {
+    let mut out: HashMap<String, Vec<Target>> = HashMap::new();
     let (mut np, mut nm) = (0u32, 0u32);
     if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) } != ERROR_SUCCESS {
         return out;
@@ -269,9 +340,17 @@ fn targets() -> HashMap<String, Vec<(String, String)>> {
                 continue;
             }
         }
-        out.entry(wide(&source.viewGdiDeviceName))
-            .or_default()
-            .push((wide(&target.monitorFriendlyDeviceName), wide(&target.monitorDevicePath)));
+        out.entry(wide(&source.viewGdiDeviceName)).or_default().push(Target {
+            model: wide(&target.monitorFriendlyDeviceName),
+            id: id_from_path(&wide(&target.monitorDevicePath)),
+            internal: matches!(
+                target.outputTechnology,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+                    | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+            ),
+        });
     }
     out
 }
@@ -290,7 +369,8 @@ fn id_from_path(path: &str) -> String {
 }
 
 /// Gives found displays their names: the one in `[[ddc]]` if set, otherwise their
-/// model, made valid and unique among all monitors. Hidden ones are dropped.
+/// model (or "Laptop screen"), made valid and unique among all monitors. Hidden ones
+/// are dropped.
 pub fn name_displays(found: Vec<Info>, cfg: &Config) -> Vec<Info> {
     let mut taken: Vec<String> = cfg.monitors.iter().map(|m| m.name.to_lowercase()).collect();
     // Names chosen in the config first, so a model name never takes one.
@@ -308,7 +388,10 @@ pub fn name_displays(found: Vec<Info>, cfg: &Config) -> Vec<Info> {
         match entry.filter(|e| !e.name.is_empty()) {
             Some(e) => info.name = e.name.clone(),
             None => {
-                let base = clean_name(&info.model);
+                let base = match info.link {
+                    Link::Ddc => clean_name(&info.model),
+                    Link::Panel => LAPTOP.to_string(),
+                };
                 let mut name = base.clone();
                 let mut n = 2;
                 while taken.contains(&name.to_lowercase()) {
@@ -323,6 +406,9 @@ pub fn name_displays(found: Vec<Info>, cfg: &Config) -> Vec<Info> {
     }
     out
 }
+
+/// What a laptop's own screen is called.
+const LAPTOP: &str = "Laptop screen";
 
 /// A model name as a valid monitor name: other characters become spaces, at most
 /// 28 characters (room for a number), never empty or `all`.
@@ -358,8 +444,7 @@ pub fn get_level(v: &dyn Vcp, s: Setting) -> Result<(i64, Range)> {
 pub fn set_level(v: &dyn Vcp, s: Setting, value: i64, range: Range) -> Result<i64> {
     let code = mccs::setting_code(s).ok_or_else(|| unsupported(s.name()))?;
     let value = settings::clamp(value, range).max(0);
-    v.set(code, value as u32)?;
-    Ok(value)
+    Ok(v.set(code, value as u32)? as i64)
 }
 
 /// A list setting's value, named as in [`mccs`] (`HDMI1`, `6500K`, `powerOn`...).
@@ -391,7 +476,7 @@ pub fn set_power(v: &dyn Vcp, on: bool, caps: &Caps) -> Result<()> {
     } else {
         5
     };
-    v.set(mccs::POWER, value)
+    v.set(mccs::POWER, value).map(|_| ())
 }
 
 pub fn muted(v: &dyn Vcp) -> Result<bool> {
@@ -432,9 +517,18 @@ impl FakeDisplay {
             (mccs::POWER, (0x01, 0x05)),
             (mccs::DISPLAY_MODE, (0x00, 0x05)),
         ];
+        FakeDisplay::with(caps, &values)
+    }
+
+    /// A laptop's own screen: brightness and nothing else.
+    pub fn laptop() -> FakeDisplay {
+        FakeDisplay::with("(vcp(10))", &[(mccs::BRIGHTNESS, (60, 100))])
+    }
+
+    fn with(caps: &str, values: &[(u8, (u32, u32))]) -> FakeDisplay {
         FakeDisplay {
             caps: caps.into(),
-            values: Mutex::new(values.into_iter().collect()),
+            values: Mutex::new(values.iter().copied().collect()),
             offline: false.into(),
             writes: Mutex::new(Vec::new()),
         }
@@ -460,13 +554,13 @@ impl Vcp for FakeDisplay {
         self.values.lock().unwrap().get(&code).copied().ok_or_else(|| unsupported(mccs::code_name(code)))
     }
 
-    fn set(&self, code: u8, value: u32) -> Result<()> {
+    fn set(&self, code: u8, value: u32) -> Result<u32> {
         self.check()?;
         let mut values = self.values.lock().unwrap();
         let entry = values.get_mut(&code).ok_or_else(|| unsupported(mccs::code_name(code)))?;
         entry.0 = value;
         self.writes.lock().unwrap().push((code, value));
-        Ok(())
+        Ok(value)
     }
 
     fn capabilities(&self) -> Result<String> {
@@ -482,7 +576,7 @@ mod tests {
     use crate::Monitor;
 
     fn info(id: &str, model: &str) -> Info {
-        Info { id: id.into(), name: String::new(), model: model.into() }
+        Info { id: id.into(), name: String::new(), model: model.into(), link: Link::Ddc }
     }
 
     #[test]
@@ -511,6 +605,19 @@ mod tests {
         for n in names {
             check_name(n).unwrap();
         }
+    }
+
+    #[test]
+    fn a_laptop_screen_is_called_that_whatever_its_model() {
+        let panel = Info { link: Link::Panel, ..info("BOE0001#1", "BOE0001") };
+        let mut cfg = Config::default();
+        assert_eq!(name_displays(vec![panel.clone()], &cfg)[0].name, "Laptop screen");
+        check_name(LAPTOP).unwrap();
+        // It is renamed and hidden like a DDC/CI monitor.
+        cfg.ddc.push(DdcEntry { id: "BOE0001#1".into(), name: "Built in".into(), hide: false });
+        assert_eq!(name_displays(vec![panel.clone()], &cfg)[0].name, "Built in");
+        cfg.ddc[0].hide = true;
+        assert!(name_displays(vec![panel], &cfg).is_empty());
     }
 
     #[test]

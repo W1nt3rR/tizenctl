@@ -1,8 +1,8 @@
-//! A monitor the CLI acts on: a Samsung one over IP Control, or any other over
-//! DDC/CI. Both answer the same questions, each on its own scale.
+//! A monitor the CLI acts on: a Samsung one over IP Control, any other over DDC/CI,
+//! or a laptop's own screen. They answer the same questions, each on its own scale.
 
 use tizen_core::config::{Config, Monitor};
-use tizen_core::ddc::{self, Display};
+use tizen_core::ddc::{self, Display, Link};
 use tizen_core::device::Device;
 use tizen_core::mccs::{self, Caps};
 use tizen_core::settings::{scale_step, Range};
@@ -13,14 +13,16 @@ type R<T> = Result<T, Error>;
 pub enum Mon<'a> {
     Tizen(&'a Monitor, Device),
     Ddc(Display),
+    /// A laptop's own screen, which only has brightness.
+    Panel(Display),
 }
 
 /// The monitors `-m` names (all of them when it names none, or `all`), in order:
-/// Samsung ones as configured, then DDC/CI ones. A Samsung monitor whose config
-/// entry is broken comes with its error. DDC/CI displays are only looked for
-/// when they could be meant.
+/// Samsung ones as configured, then DDC/CI ones and a laptop's own screen. A Samsung
+/// monitor whose config entry is broken comes with its error. The others are only
+/// looked for when they could be meant.
 pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>>)>> {
-    let all = names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case("all"));
+    let all = all_meant(names);
     let want = |n: &str| all || names.iter().any(|x| x.eq_ignore_ascii_case(n));
     let need_ddc = all || names.iter().any(|n| cfg.monitor(n).is_none());
     let displays = if need_ddc { ddc::displays(cfg, true) } else { Vec::new() };
@@ -43,7 +45,7 @@ pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>
         .filter(|m| want(&m.name))
         .map(|m| (m.name.clone(), m.device().map(|d| Mon::Tizen(m, d))))
         .collect();
-    out.extend(displays.into_iter().filter(|d| want(&d.info.name)).map(|d| (d.info.name.clone(), Ok(Mon::Ddc(d)))));
+    out.extend(displays.into_iter().filter(|d| want(&d.info.name)).map(|d| (d.info.name.clone(), Ok(Mon::from(d)))));
     if out.is_empty() {
         return Err(Error::Config(
             "no monitors: none are configured (run `tizenctl setup` for Samsung monitors) and none answer DDC/CI"
@@ -53,27 +55,51 @@ pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>
     Ok(out)
 }
 
-/// `brightness 31` on a Samsung monitor; `brightness 62 of 100` on a DDC/CI one,
-/// whose scale is its own.
-pub fn level_text(s: Setting, v: i64, range: Range, ddc: bool) -> String {
+/// Whether `-m` picks every monitor: it names none, or `all`.
+pub fn all_meant(names: &[String]) -> bool {
+    names.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case("all"))
+}
+
+/// `brightness 31` on a Samsung monitor; `brightness 62 of 100` on any other, whose
+/// scale is its own.
+pub fn level_text(s: Setting, v: i64, range: Range, own_scale: bool) -> String {
     let name = s.label().to_lowercase();
-    if ddc {
+    if own_scale {
         format!("{name} {v} of {}", range.1)
     } else {
         format!("{name} {v}")
     }
 }
 
+impl From<Display> for Mon<'_> {
+    fn from(d: Display) -> Self {
+        match d.info.link {
+            Link::Ddc => Mon::Ddc(d),
+            Link::Panel => Mon::Panel(d),
+        }
+    }
+}
+
+/// What a laptop screen answers to anything but brightness.
+pub fn only_brightness() -> Error {
+    Error::Unsupported("a laptop screen only has brightness".into())
+}
+
 impl Mon<'_> {
-    pub fn is_ddc(&self) -> bool {
-        matches!(self, Mon::Ddc(_))
+    /// Its values are on its own scale, not Samsung's.
+    pub fn own_scale(&self) -> bool {
+        !matches!(self, Mon::Tizen(..))
+    }
+
+    pub fn is_panel(&self) -> bool {
+        matches!(self, Mon::Panel(_))
     }
 
     /// A setting's value and range.
     pub fn get(&self, s: Setting) -> R<(i64, Range)> {
         match self {
             Mon::Tizen(_, d) => Ok((d.get(s)?, s.range())),
-            Mon::Ddc(d) => ddc::get_level(d, s),
+            Mon::Ddc(d) | Mon::Panel(d) => ddc::get_level(d, s),
         }
     }
 
@@ -85,7 +111,7 @@ impl Mon<'_> {
                 let t = Target::parse(value, s.range()).map_err(Error::Other)?;
                 Ok((d.apply(s, t)?, s.range()))
             }
-            Mon::Ddc(d) => {
+            Mon::Ddc(d) | Mon::Panel(d) => {
                 let (cur, range) = ddc::get_level(d, s)?;
                 let t = Target::parse(value, range).map_err(Error::Other)?;
                 let v = t.resolve(range, Some(cur)).expect("the current value is known");
@@ -98,12 +124,12 @@ impl Mon<'_> {
     }
 
     /// Brightness up or down by `delta` on the 0-50 scale: the same fraction of a
-    /// DDC/CI monitor's own scale.
+    /// monitor's own scale if it has one.
     pub fn step(&self, delta: i64) -> R<(i64, Range)> {
         let s = Setting::Backlight;
         match self {
             Mon::Tizen(_, d) => Ok((d.apply(s, Target::Rel(delta))?, s.range())),
-            Mon::Ddc(d) => {
+            Mon::Ddc(d) | Mon::Panel(d) => {
                 let (cur, range) = ddc::get_level(d, s)?;
                 let v = Target::Rel(scale_step(delta, s.range(), range)).resolve(range, Some(cur)).unwrap_or(cur);
                 if v == cur {
@@ -118,7 +144,7 @@ impl Mon<'_> {
     pub fn read_all(&self) -> R<Vec<(Setting, i64, Range)>> {
         match self {
             Mon::Tizen(_, d) => Ok(d.read_all()?.into_iter().map(|(s, v)| (s, v, s.range())).collect()),
-            Mon::Ddc(d) => {
+            Mon::Ddc(d) | Mon::Panel(d) => {
                 let caps = self.caps()?;
                 let mut out = Vec::new();
                 for s in caps.settings() {
@@ -134,7 +160,7 @@ impl Mon<'_> {
 
     pub fn caps(&self) -> R<Caps> {
         match self {
-            Mon::Ddc(d) => Ok(Caps::parse(&tizen_core::ddc::Vcp::capabilities(d)?)),
+            Mon::Ddc(d) | Mon::Panel(d) => Ok(Caps::parse(&tizen_core::ddc::Vcp::capabilities(d)?)),
             Mon::Tizen(..) => Err(Error::Unsupported("capabilities are a DDC/CI thing".into())),
         }
     }
@@ -143,6 +169,7 @@ impl Mon<'_> {
         match self {
             Mon::Tizen(_, d) => d.get_choice(c),
             Mon::Ddc(d) => ddc::get_choice(d, c),
+            Mon::Panel(_) => Err(only_brightness()),
         }
     }
 
@@ -150,6 +177,7 @@ impl Mon<'_> {
         match self {
             Mon::Tizen(_, d) => d.set_choice(c, v),
             Mon::Ddc(d) => ddc::set_choice(d, c, v),
+            Mon::Panel(_) => Err(only_brightness()),
         }
     }
 
@@ -167,6 +195,7 @@ impl Mon<'_> {
         match self {
             Mon::Tizen(_, d) => d.muted(),
             Mon::Ddc(d) => ddc::muted(d),
+            Mon::Panel(_) => Err(only_brightness()),
         }
     }
 
@@ -174,6 +203,7 @@ impl Mon<'_> {
         match self {
             Mon::Tizen(_, d) => d.set_mute(on),
             Mon::Ddc(d) => ddc::set_mute(d, on),
+            Mon::Panel(_) => Err(only_brightness()),
         }
     }
 }
@@ -183,7 +213,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ddc_levels_say_their_scale() {
+    fn levels_on_their_own_scale_say_it() {
         assert_eq!(level_text(Setting::Backlight, 31, (0, 50), false), "brightness 31");
         assert_eq!(level_text(Setting::Backlight, 62, (0, 100), true), "brightness 62 of 100");
     }

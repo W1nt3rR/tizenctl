@@ -1,4 +1,5 @@
-//! Tests against the real monitors in your config. Ignored by default.
+//! Tests against the real monitors in your config, and a laptop's own screen.
+//! Ignored by default.
 //!
 //!   set TIZENCTL_LIVE=1 && cargo test -p tizen-core --test live -- --ignored
 //!
@@ -6,6 +7,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use tizen_core::ddc::{self, Link};
 use tizen_core::{probe, Config, Setting};
 
 /// The tests share real monitors, so they must not run at the same time.
@@ -70,4 +72,32 @@ fn all_getters_answer() {
             }
         }
     }
+}
+
+/// Skips itself when there is no laptop screen, or it is off (the lid is closed).
+#[test]
+#[ignore]
+fn laptop_screen_set_and_restore() {
+    if std::env::var_os("TIZENCTL_LIVE").is_none() {
+        eprintln!("skipped: set TIZENCTL_LIVE=1 to run against real monitors");
+        return;
+    }
+    let _hw = HARDWARE.lock().unwrap_or_else(|e| e.into_inner());
+    let displays = ddc::displays(&Config::default(), false);
+    let Some(d) = displays.iter().find(|d| d.info.link == Link::Panel) else {
+        eprintln!("skipped: no laptop screen in use");
+        return;
+    };
+    let b = Setting::Backlight;
+    let (orig, range) = ddc::get_level(d, b).unwrap();
+    let want = if orig > 50 { orig - 10 } else { orig + 10 };
+    let set = ddc::set_level(d, b, want, range);
+    // Windows may glide to the new level.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let read = ddc::get_level(d, b);
+    let restored = ddc::set_level(d, b, orig, range);
+    let set = set.unwrap();
+    assert_ne!(set, orig);
+    assert_eq!(read.unwrap().0, set, "read back");
+    assert_eq!(restored.unwrap(), orig, "restored");
 }

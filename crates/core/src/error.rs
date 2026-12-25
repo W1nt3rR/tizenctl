@@ -49,6 +49,10 @@ pub enum Error {
     #[error("{display} did not answer over DDC/CI ({message})")]
     Ddc { display: String, message: String },
 
+    /// Windows couldn't read or set a laptop screen's brightness.
+    #[error("Windows couldn't {0}")]
+    Panel(String),
+
     #[error("{0}")]
     Unsupported(String),
 
@@ -62,9 +66,10 @@ impl Error {
         matches!(self, Error::Unreachable { .. } | Error::Timeout { .. } | Error::Http(_))
     }
 
-    /// The monitor is off, not on the network, or not answering DDC/CI.
+    /// The monitor is off, not on the network, or not answering DDC/CI (or, for a
+    /// laptop screen, Windows).
     pub fn is_offline(&self) -> bool {
-        matches!(self, Error::Unreachable { .. } | Error::Timeout { .. } | Error::Ddc { .. })
+        matches!(self, Error::Unreachable { .. } | Error::Timeout { .. } | Error::Ddc { .. } | Error::Panel(_))
     }
 
     pub fn needs_pairing(&self) -> bool {

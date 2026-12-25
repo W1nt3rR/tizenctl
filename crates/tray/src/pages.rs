@@ -4,7 +4,7 @@
 use tizen_core::probe::display_choice;
 use tizen_core::{autostart, update, Channel, Choice, FollowPower, Setting};
 
-use crate::app::{Action, App, MonState};
+use crate::app::{Action, App, Kind as MonKind, MonState};
 use crate::flyout::{Flyout, Hit, Page, Section};
 use crate::ui::{glyph, Below, Button, Kind, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
 
@@ -91,6 +91,10 @@ fn main_page(app: &App, ui: &mut Ui) {
             );
         }
         ui.group(&rows);
+        // Only the laptop's own screen: the way to add a Samsung monitor stays in sight.
+        if mons.iter().all(|m| m.kind == MonKind::Panel) {
+            ui.center_button(Button::new("Set up Samsung monitors", Kind::Tonal, Hit::Setup));
+        }
     }
     drop(mons);
     footer(app, ui);
@@ -108,10 +112,19 @@ fn brightness_row(i: usize, m: &MonState) -> Row<'static> {
         size: Size::M,
         icon: Some(glyph::SUN),
     };
-    let row = Row::new(m.name.clone()).title().hit(Hit::Page(Page::Monitor(i))).below(Below::Slider(slider));
+    let row = Row::new(m.name.clone()).title().below(Below::Slider(slider));
+    if m.kind == MonKind::Panel {
+        // Brightness is all it has, so there is no page behind it.
+        return if m.online == Some(false) {
+            row.trailing(Trailing::Value("Offline".into())).sub("Windows can't read its brightness")
+        } else {
+            row.trailing(Trailing::Value(value.map_or_else(|| "…".into(), |v| v.to_string())))
+        };
+    }
+    let row = row.hit(Hit::Page(Page::Monitor(i)));
     if m.needs_pair {
         row.trailing(Trailing::Button(Button::new("Pair", Kind::Tonal, Hit::Pair(i)))).sub("Needs pairing").error()
-    } else if m.online == Some(false) && m.is_ddc() {
+    } else if m.online == Some(false) && !m.is_tizen() {
         row.trailing(Trailing::Next("Offline".into())).sub("Not answering over DDC/CI")
     } else if m.online == Some(false) {
         row.trailing(Trailing::Next("Offline".into())).sub("Turned off or out of reach")
@@ -162,7 +175,7 @@ fn unusable_notice(ui: &mut Ui, i: usize, m: &MonState) {
             button: Some(Button::new("Pair", Kind::Danger, Hit::Pair(i))),
         });
     } else if m.online == Some(false) {
-        let detail = if m.is_ddc() {
+        let detail = if !m.is_tizen() {
             "It is turned off, or DDC/CI is off in its menu. Its settings come back when it answers."
         } else {
             "It is turned off or out of reach. Its settings come back when it does."
@@ -176,7 +189,7 @@ fn unusable_notice(ui: &mut Ui, i: usize, m: &MonState) {
             button: None,
         });
     } else if m.standby() {
-        let detail = if m.is_ddc() {
+        let detail = if !m.is_tizen() {
             "Its settings can be changed once it is on. Some monitors only come back on with their power button."
         } else {
             "It is in standby. Its settings can be changed once it is on."
@@ -204,9 +217,9 @@ fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
         icon: None,
     };
     // Over DDC/CI, "colour" and "tint" are saturation and hue.
-    let label = match (m.is_ddc(), s) {
-        (true, Setting::Color) => "Saturation",
-        (true, Setting::Tint) => "Hue",
+    let label = match (m.is_tizen(), s) {
+        (false, Setting::Color) => "Saturation",
+        (false, Setting::Tint) => "Hue",
         _ => s.label(),
     };
     Row::new(label)
@@ -219,7 +232,7 @@ fn picture_section(app: &App, ui: &mut Ui, i: usize) {
     let mons = app.mons.borrow();
     let m = &mons[i];
     unusable_notice(ui, i, m);
-    if m.is_ddc() {
+    if !m.is_tizen() {
         return ddc_picture(ui, i, m);
     }
     let rows: Vec<Row> = PICTURE.iter().map(|&s| slider_row(i, m, s)).collect();
@@ -250,7 +263,7 @@ fn ddc_picture(ui: &mut Ui, i: usize, m: &MonState) {
         );
     }
     if picture.is_empty() && colour.is_empty() && sound.is_empty() {
-        ui.caption("Brightness is all it offers over DDC/CI");
+        ui.caption("Brightness is all it offers");
         return;
     }
     let mut first = true;
@@ -271,7 +284,7 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
     let m = &mons[i];
     unusable_notice(ui, i, m);
     // Over DDC/CI: colour presets and display modes, only the lists it has.
-    let titles = if m.is_ddc() {
+    let titles = if !m.is_tizen() {
         [(Choice::ColorTone, "Colour preset"), (Choice::PictureMode, "Display mode"), (Choice::Input, "Input")]
     } else {
         [(Choice::PictureMode, "Picture mode"), (Choice::ColorTone, "Colour tone"), (Choice::Input, "Input")]
@@ -279,10 +292,10 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
     let lists: Vec<(Choice, &str, Vec<_>)> = titles
         .into_iter()
         .map(|(c, title)| (c, title, app.choices(i, c)))
-        .filter(|(_, _, items)| !m.is_ddc() || !items.is_empty())
+        .filter(|(_, _, items)| m.is_tizen() || !items.is_empty())
         .collect();
     if lists.is_empty() {
-        ui.caption("It lists no modes or inputs over DDC/CI");
+        ui.caption("It has no modes or inputs to choose from");
         return;
     }
     let rows: Vec<Row> = lists
@@ -294,7 +307,7 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
                 .map(|(k, it)| Opt::new(&it.label, it.current, Hit::Act(Action::Choose(i, *c, k))).enabled(m.usable()))
                 .collect();
             let note = match c {
-                _ if m.is_ddc() => String::new(),
+                _ if !m.is_tizen() => String::new(),
                 Choice::PictureMode if items.len() <= 1 => "Other modes are locked (is Game Mode on?)".to_string(),
                 Choice::ColorTone if !items.iter().any(|it| it.current) => m
                     .color_tone
@@ -312,7 +325,7 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
 fn power_section(app: &App, ui: &mut Ui, i: usize) {
     let mons = app.mons.borrow();
     let m = &mons[i];
-    if m.is_ddc() {
+    if !m.is_tizen() {
         return ddc_power(ui, i, m);
     }
     let state = match (m.online, m.power.as_deref()) {
@@ -339,7 +352,7 @@ fn power_section(app: &App, ui: &mut Ui, i: usize) {
 /// On and off over DDC/CI, when the monitor has them. No restart, no pairing.
 fn ddc_power(ui: &mut Ui, i: usize, m: &MonState) {
     if !m.has(Choice::Power) {
-        ui.caption("It can't be turned on or off over DDC/CI");
+        ui.caption("It can't be turned on or off from here");
         return;
     }
     let state = match (m.online, m.power.as_deref()) {
@@ -433,7 +446,7 @@ fn settings_page(app: &App, ui: &mut Ui) {
     ui.subheader("Monitors");
     ui.group(&[
         Row::new("Find and pair Samsung monitors")
-            .sub("Opens a console window. DDC/CI monitors are found by themselves.")
+            .sub("Opens a console window. DDC/CI monitors and laptop screens are found by themselves.")
             .trailing(Trailing::Launch)
             .hit(Hit::Setup),
         Row::new("Refresh")
@@ -464,7 +477,7 @@ fn about_page(app: &App, ui: &mut Ui) {
         glyph::SUN,
         "tizenctl",
         &format!(
-            "Version {VERSION} · {channel} channel\nReal brightness control for Samsung Tizen and DDC/CI monitors."
+            "Version {VERSION} · {channel} channel\nReal brightness control for Samsung Tizen and DDC/CI monitors, and laptop screens."
         ),
     );
     let (status, detail) = app.updater.status();

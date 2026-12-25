@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tizen_core::config::{self, Channel, Config, FollowPower};
-use tizen_core::ddc::{self, Vcp};
+use tizen_core::ddc::{self, Link, Vcp};
 use tizen_core::discovery::{self, Found, Sweep};
 use tizen_core::mccs::{self, Caps};
 use tizen_core::probe::display_choice;
@@ -50,9 +50,9 @@ const TIMER_SCHEDULE: usize = 1;
 const TIMER_CONFIG: usize = 2;
 const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
-/// One-shot: look for DDC/CI displays again, after displays changed or the PC woke.
+/// One-shot: look for displays again, after displays changed or the PC woke.
 const TIMER_DISPLAYS: usize = 5;
-/// The 60 s refresh also looks for DDC/CI displays every this many ticks, for
+/// The 60 s refresh also looks for displays every this many ticks, for
 /// monitors that were off (or had DDC/CI off) at the last look.
 const DETECT_EVERY: u32 = 5;
 
@@ -76,15 +76,26 @@ pub enum Kind {
     Tizen,
     /// Any other monitor, over DDC/CI.
     Ddc,
+    /// A laptop's own screen, through Windows. It only has brightness.
+    Panel,
+}
+
+impl From<Link> for Kind {
+    fn from(l: Link) -> Kind {
+        match l {
+            Link::Ddc => Kind::Ddc,
+            Link::Panel => Kind::Panel,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct MonState {
     pub name: String,
     pub kind: Kind,
-    /// The ranges a DDC/CI monitor reported. Samsung ones use [`Setting::range`].
+    /// The ranges the monitor reported. Samsung ones use [`Setting::range`].
     pub ranges: HashMap<Setting, Range>,
-    /// DDC/CI: the settings it has, in panel order, and the values of its lists
+    /// Not Samsung: the settings it has, in panel order, and the values of its lists
     /// (empty for mute and power, which it has when they are present).
     pub settings: Vec<Setting>,
     pub lists: HashMap<Choice, Vec<String>>,
@@ -114,8 +125,8 @@ impl MonState {
         self.online != Some(false) && !self.needs_pair && !self.standby()
     }
 
-    pub fn is_ddc(&self) -> bool {
-        self.kind == Kind::Ddc
+    pub fn is_tizen(&self) -> bool {
+        self.kind == Kind::Tizen
     }
 
     /// A setting's range on this monitor.
@@ -125,11 +136,12 @@ impl MonState {
 
     /// Whether it has a list setting (every Samsung monitor has them all).
     pub fn has(&self, c: Choice) -> bool {
-        !self.is_ddc() || self.lists.contains_key(&c)
+        self.is_tizen() || self.lists.contains_key(&c)
     }
 }
 
-/// A DDC/CI display the app found, kept across config reloads.
+/// A DDC/CI display (or the laptop's own screen) the app found, kept across config
+/// reloads.
 #[derive(Clone)]
 pub struct DdcDisplay {
     pub info: ddc::Info,
@@ -280,7 +292,7 @@ impl App {
         app.update_icon();
         app.add_tray_icon();
         if demo() {
-            app.ddc.borrow_mut().push(demo_display());
+            *app.ddc.borrow_mut() = demo_displays(&app.cfg.borrow());
         }
         app.apply_config();
         app.detect_displays();
@@ -330,9 +342,10 @@ impl App {
                 mons.push(st);
             }
             for d in &displays {
-                let mut st = previous(&d.info.name, Kind::Ddc);
+                let kind = d.info.link.into();
+                let mut st = previous(&d.info.name, kind);
                 st.name = d.info.name.clone();
-                st.kind = Kind::Ddc;
+                st.kind = kind;
                 st.settings = worker::ddc_settings(&d.caps);
                 st.lists = ddc_lists(&d.caps);
                 mons.push(st);
@@ -372,7 +385,7 @@ impl App {
                     log!("config reloaded");
                     *self.cfg.borrow_mut() = c;
                     self.apply_config();
-                    // DDC/CI names and hidden displays come from the config.
+                    // Displays' names and which to hide come from the config.
                     self.detect_displays();
                 }
             }
@@ -681,9 +694,9 @@ impl App {
         }
     }
 
-    // ---------- DDC/CI displays ----------
+    // ---------- DDC/CI displays and the laptop's own screen ----------
 
-    /// Looks for DDC/CI displays in the background; [`App::on_displays`] gets the
+    /// Looks for them in the background; [`App::on_displays`] gets the
     /// result. Capabilities already read are kept, as reading them takes seconds.
     fn detect_displays(&self) {
         if demo() {
@@ -725,7 +738,7 @@ impl App {
         };
         if !same || first {
             let names: Vec<String> = found.iter().map(|d| format!("{} ({})", d.info.name, d.info.model)).collect();
-            log!("DDC/CI monitors: {}", if names.is_empty() { "none".into() } else { names.join(", ") });
+            log!("other displays: {}", if names.is_empty() { "none".into() } else { names.join(", ") });
         }
         if !same {
             *self.ddc.borrow_mut() = found;
@@ -972,7 +985,7 @@ impl App {
         let wol = self.cfg.borrow().general.wake_on_lan;
         let targets: Vec<usize> = {
             let mons = self.mons.borrow();
-            (0..mons.len()).filter(|&i| !mons[i].is_ddc() || (ddc_too && mons[i].has(Choice::Power))).collect()
+            (0..mons.len()).filter(|&i| mons[i].is_tizen() || (ddc_too && mons[i].has(Choice::Power))).collect()
         };
         for i in targets {
             self.job(i, if on { Job::PowerOn { wol } } else { Job::PowerOff });
@@ -1037,7 +1050,7 @@ impl App {
             .mons
             .borrow()
             .iter()
-            .any(|m| !m.is_ddc() && m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
+            .any(|m| m.is_tizen() && m.offline_since.is_some_and(|t| t.elapsed() > Duration::from_secs(120)));
         let has_duid = self.cfg.borrow().monitors.iter().any(|m| !m.duid.is_empty());
         let recent = self.last_discovery.get().is_some_and(|t| t.elapsed() < self.discovery_interval.get());
         if !stale || !has_duid || recent || self.discovering.get() {
@@ -1114,7 +1127,7 @@ impl App {
         let cfg = self.cfg.borrow();
         let mons = self.mons.borrow();
         let item = |value: String, label: String, current: bool| ChoiceItem { value, label, current };
-        if let (Some(st), Some(code)) = (mons.get(i).filter(|m| m.is_ddc()), mccs::choice_code(c)) {
+        if let (Some(st), Some(code)) = (mons.get(i).filter(|m| !m.is_tizen()), mccs::choice_code(c)) {
             let current = match c {
                 Choice::Input => st.input.as_deref(),
                 Choice::PictureMode => st.picture_mode.as_deref(),
@@ -1250,7 +1263,7 @@ impl App {
             Action::Choose(i, c, k) => {
                 let Some(item) = self.choices(i, c).into_iter().nth(k) else { return };
                 self.job(i, Job::SetChoice(c, item.value));
-                let ddc = self.mons.borrow().get(i).is_some_and(MonState::is_ddc);
+                let ddc = self.mons.borrow().get(i).is_some_and(|m| m.kind == Kind::Ddc);
                 if ddc || matches!(c, Choice::PictureMode | Choice::Input) {
                     // Backlight is stored per picture mode, and picture settings can
                     // be per input (or, over DDC/CI, per preset): re-read everything after.
@@ -1346,12 +1359,20 @@ fn demo_state(i: usize, st: &mut MonState) {
     st.input = Some("HDMI1".into());
 }
 
-/// A pretend DDC/CI monitor for demo mode, with a real worker behind it.
-fn demo_display() -> DdcDisplay {
-    let fake = ddc::FakeDisplay::new();
-    let caps = Caps::parse(&fake.capabilities().unwrap_or_default());
-    let info = ddc::Info { id: "DEMO".into(), name: "Demo DDC".into(), model: caps.model.clone() };
-    DdcDisplay { info, vcp: Arc::new(fake), caps }
+/// A pretend DDC/CI monitor and laptop screen for demo mode, with real workers
+/// behind them. `[[ddc]]` entries rename and hide them, by the ids `DEMO` and `LAPTOP`.
+fn demo_displays(cfg: &Config) -> Vec<DdcDisplay> {
+    let info =
+        |id: &str, model: &str, link| ddc::Info { id: id.into(), name: String::new(), model: model.into(), link };
+    let infos = vec![info("DEMO", "Demo DDC", Link::Ddc), info("LAPTOP", "Demo laptop", Link::Panel)];
+    ddc::name_displays(infos, cfg)
+        .into_iter()
+        .map(|info| {
+            let fake = if info.link == Link::Ddc { ddc::FakeDisplay::new() } else { ddc::FakeDisplay::laptop() };
+            let caps = Caps::parse(&fake.capabilities().unwrap_or_default());
+            DdcDisplay { info, vcp: Arc::new(fake), caps }
+        })
+        .collect()
 }
 
 /// The values a DDC/CI monitor lists for each list setting. Mute and power are
