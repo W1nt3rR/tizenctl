@@ -9,6 +9,12 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.2
+
+- **Screens that are off stay off:** while Windows has the screens off, the tray app no longer asks DDC/CI monitors and laptop screens anything, because some monitors wake up or flicker then. The schedule catches up when the screens come back on.
+- **Rounder steps:** the hotkeys now change the brightness by 5 of 50 (10 of 100) in new installs. Settings files that already exist keep their step; to change it, edit `step` in the settings file.
+- **Dimmed screens:** if the monitors follow Windows' displays, one you turned off yourself no longer comes back on after Windows only dimmed the screens.
+
 ## 0.8.0-beta.1
 
 A smoother tray panel, from a full review of how it looks and works:
