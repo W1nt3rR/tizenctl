@@ -20,9 +20,10 @@ use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
-    actions, canvas, div, point, px, AsyncApp, Bounds, Context, DispatchPhase, FocusHandle, GraphicalEnvironment,
-    KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollHandle, Subscription, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, WindowingRequest,
+    actions, canvas, div, point, px, AsyncApp, AvailableSpace, Bounds, Context, DispatchPhase, FocusHandle,
+    GraphicalEnvironment, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
+    ScrollHandle, Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, WindowingRequest,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tizen_core::Setting;
@@ -32,7 +33,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::{app, cursor_pos, Action, App};
 use crate::theme::Theme;
-use crate::ui::{self, hsla, slider_value, with_alpha, Ui, TABS_H, TOP_BAR_H, WIDTH};
+use crate::ui::{self, hsla, slider_pos, with_alpha, Ui, TABS_H, TOP_BAR_H, WIDTH};
 use crate::{log, osd, pages};
 
 /// The panel never grows taller than this (DIPs); longer pages scroll.
@@ -73,6 +75,22 @@ pub enum Section {
     Power,
 }
 
+/// A slider being dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub mon: usize,
+    pub setting: Setting,
+    /// Where its handle is, 0 to 1 along the track. It follows the pointer smoothly,
+    /// also between two values.
+    pub at: f32,
+    /// How far from the handle's middle it was picked up, on the same scale.
+    grab: f32,
+}
+
+/// A wheel that scrolls the page doesn't start moving a slider that comes under the
+/// pointer, until it has rested this long.
+const WHEEL_REST: Duration = Duration::from_millis(400);
+
 /// What a control does when clicked.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -94,6 +112,8 @@ pub enum Cmd {
     Refresh,
     /// The page measured this tall (DIPs): size the window to it.
     Place(f32),
+    /// Another page, measured before it is drawn: size the window to it and show it.
+    Turn(Page, f32),
     /// Drawn at the right size off-screen: move it next to the tray icon.
     Reveal,
     Osd(osd::Cmd),
@@ -142,6 +162,7 @@ pub fn start(cx: &mut gpui::App) {
                 }
                 Cmd::Refresh => app.flyout.redraw(cx),
                 Cmd::Place(h) => app.flyout.place(h),
+                Cmd::Turn(page, h) => app.flyout.turn(page, h),
                 Cmd::Reveal => app.flyout.reveal(),
                 Cmd::Osd(c) => app.osd.run(c, cx).await,
                 Cmd::Release(generation) => release(generation, cx),
@@ -209,6 +230,20 @@ fn release(uses: u64, cx: &mut AsyncApp) {
             }
         })
         .detach();
+    }
+}
+
+/// Debug builds only: with `TIZENCTL_TRAY_PIN` set, the panel doesn't take the focus
+/// or close without it, to try it out while the PC is in use.
+fn pinned() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("TIZENCTL_TRAY_PIN").is_some()
+}
+
+fn to_front(hwnd: HWND) {
+    if !pinned() {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
 }
 
@@ -292,15 +327,28 @@ pub struct Flyout {
     redraw_queued: Cell<bool>,
     hidden_at: Cell<Option<Instant>>,
     page: Cell<Page>,
+    /// The page on screen: `page`, or the one before it for the frame in which `page`
+    /// is measured.
+    drawn: Cell<Page>,
     /// Where the back button of the About page leads.
     about_parent: Cell<Page>,
     section: Cell<Section>,
-    drag: Cell<Option<(usize, Setting)>>,
+    drag: Cell<Option<Drag>>,
     wheel: Cell<f32>,
+    /// When the wheel last scrolled the page.
+    scrolled_at: Cell<Option<Instant>>,
+    /// The tallest tab of a monitor's page so far. The others are drawn as tall, so
+    /// that the tabs stay where they are.
+    tab_h: Cell<f32>,
     scroll: ScrollHandle,
+    /// How much of the page didn't fit when the scroll bar was last drawn. It is drawn
+    /// before the page is laid out, so from the frame before.
+    bar_max: Cell<f32>,
     /// Keyboard focus in the pinned header and in the scrolling page.
     head_focus: ui::Focus,
     body_focus: ui::Focus,
+    /// Of a page that is only measured.
+    next_focus: ui::Focus,
 }
 
 impl Flyout {
@@ -310,6 +358,15 @@ impl Flyout {
 
     pub fn section(&self) -> Section {
         self.section.get()
+    }
+
+    pub fn drag(&self) -> Option<Drag> {
+        self.drag.get()
+    }
+
+    /// The page doesn't fit, so it scrolls.
+    fn scrolls(&self) -> bool {
+        self.scroll.max_offset().y.as_f32() > 0.5
     }
 
     pub fn toggle(&self) {
@@ -342,6 +399,7 @@ impl Flyout {
             self.go(page);
         } else {
             self.page.set(page);
+            self.draw_page(page);
             self.show();
         }
     }
@@ -352,11 +410,14 @@ impl Flyout {
         }
         self.hidden_at.set(Some(Instant::now()));
         self.reveal.set(false);
-        self.drag.set(None);
+        let dragged = self.drag.take().is_some();
         self.page.set(Page::Main);
-        self.scroll_to(0.0);
+        self.draw_page(Page::Main);
         if let Some(app) = app() {
             app.updater.dismiss();
+            if dragged {
+                app.drag_ended();
+            }
         }
         send(Cmd::Hide);
     }
@@ -384,12 +445,12 @@ impl Flyout {
         if let Page::Monitor(i) = self.page.get() {
             if i >= monitors {
                 self.page.set(Page::Main);
-                self.scroll_to(0.0);
+                self.draw_page(Page::Main);
             }
         }
     }
 
-    /// Switches to `page`, from the top.
+    /// Switches to `page`, from the top. On screen, [`Flyout::turn`] does it.
     fn go(&self, page: Page) {
         if page == Page::About && self.page.get() == Page::Settings {
             self.about_parent.set(Page::Settings);
@@ -400,8 +461,18 @@ impl Flyout {
             }
         }
         self.page.set(page);
-        self.scroll_to(0.0);
+        if !self.visible.get() || self.reveal.get() {
+            self.draw_page(page);
+        }
         self.relayout();
+    }
+
+    /// `page` is the one on screen from the next frame on, from the top.
+    fn draw_page(&self, page: Page) {
+        if self.drawn.replace(page) != page {
+            self.tab_h.set(0.0);
+        }
+        self.scroll_to(0.0);
     }
 
     fn back(&self) {
@@ -439,10 +510,17 @@ impl Flyout {
                 self.hide();
                 app.setup();
             }
-            Hit::Update => app.updater.on_banner_click(app),
+            Hit::Update => app.updater.on_click(app),
             Hit::Act(a) => app.run_action(a),
         }
         self.invalidate();
+    }
+
+    /// Adds up the wheel's movement. Returns the whole notches.
+    fn notches(&self, lines: f32) -> i64 {
+        let acc = self.wheel.get() + lines / lines_per_notch();
+        self.wheel.set(acc.fract());
+        acc.trunc() as i64
     }
 
     /// Moves one slider by `delta` (with linking, like dragging it).
@@ -478,6 +556,8 @@ impl Flyout {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Opaque,
+            // Every frame, also while another window has the focus.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let task = cx.update(|cx| cx.open_window(options, |window, cx| cx.new(|cx| Panel::new(window, cx))));
@@ -526,9 +606,7 @@ impl Flyout {
                 let (x, y, w, hp) = Self::position(center, work, scale, h);
                 frame(hwnd, &app.theme.get());
                 set_client_rect(hwnd, x, y, Some((w, hp)), SWP_SHOWWINDOW);
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                to_front(hwnd);
             }
             // Otherwise off-screen first, so GPUI draws (and measures) the page
             // before anyone sees it.
@@ -581,13 +659,22 @@ impl Flyout {
         if !self.visible.get() || self.max_h.get() <= 0.0 {
             return;
         }
-        let want = (header + content).min(self.max_h.get().max(header)).ceil();
+        // The page got longer or shorter: draw the scroll bar for what it is now.
+        if ((header + content - viewport).max(0.0) - self.bar_max.get()).abs() > 1.0 {
+            self.invalidate();
+        }
+        let mut want = header + content;
+        if let Page::Monitor(_) = self.drawn.get() {
+            want = want.max(self.tab_h.get());
+            self.tab_h.set(want);
+        }
+        let want = self.fitting(want, header);
         if (want - viewport).abs() <= 1.0 {
             self.stale.set(0);
             if self.reveal.replace(false) {
                 send(Cmd::Reveal);
             } else {
-                self.last_shown.set(Some((self.page.get(), want)));
+                self.last_shown.set(Some((self.drawn.get(), want)));
             }
         } else if (self.requested.get() - want).abs() > 0.5 {
             self.requested.set(want);
@@ -598,6 +685,24 @@ impl Flyout {
             self.reveal.set(false);
             send(Cmd::Reveal);
         }
+    }
+
+    /// The height of the window for a page this tall.
+    fn fitting(&self, page: f32, header: f32) -> f32 {
+        page.min(self.max_h.get().max(header)).ceil()
+    }
+
+    /// Goes to a page that was just measured. The window has its size before the page is
+    /// first drawn, so that it doesn't flash up in the size of the page before.
+    fn turn(&self, page: Page, h: f32) {
+        if !self.visible.get() || self.page.get() != page || self.drawn.get() == page {
+            return;
+        }
+        self.draw_page(page);
+        self.requested.set(h);
+        self.stale.set(0);
+        self.invalidate();
+        send(Cmd::Place(h));
     }
 
     /// Sizes the window to `h` DIPs: off-screen while it waits to be revealed,
@@ -613,6 +718,11 @@ impl Flyout {
         let (x, y, w, hp) = Self::position(center, work, scale, h);
         let (x, y) = if self.reveal.get() { (left, OFFSCREEN_Y) } else { (x, y) };
         set_client_rect(hwnd, x, y, Some((w, hp)), SWP_NOACTIVATE);
+        // Draw it now: until the next frame, Windows would show the old picture in the
+        // new size.
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
     }
 
     /// Drawn at its size off-screen: move it (only move) next to the tray icon.
@@ -629,10 +739,8 @@ impl Flyout {
         }
         let (x, y, _, _) = Self::position(center, work, scale, client.bottom as f32 / scale);
         frame(hwnd, &app.theme.get());
-        set_client_rect(hwnd, x, y, None, SWP_SHOWWINDOW);
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
+        set_client_rect(hwnd, x, y, None, if pinned() { SWP_SHOWWINDOW | SWP_NOACTIVATE } else { SWP_SHOWWINDOW });
+        to_front(hwnd);
     }
 
     /// Where a panel `h` DIPs tall goes: by the tray icon, inside the work area.
@@ -665,26 +773,61 @@ pub fn activate(hit: Hit) {
     later(move |app| app.flyout.activate(app, hit));
 }
 
-pub fn dragging() -> Option<(usize, Setting)> {
-    app().and_then(|a| a.flyout.drag.get())
+pub fn dragging() -> Option<Drag> {
+    app().and_then(|a| a.flyout.drag())
 }
 
-pub fn start_drag(mon: usize, setting: Setting, value: i64) {
-    if let Some(app) = app() {
-        app.flyout.drag.set(Some((mon, setting)));
-    }
-    later(move |app| app.set_value(mon, setting, value));
-}
-
-/// Wheel notches over a slider: one step per notch.
-pub fn wheel(mon: usize, setting: Setting, lines: f32) {
+/// The mouse went down on a slider at `x`. `handle`: where its handle is. Picked up by
+/// the handle, the slider moves with the pointer from where it is; pressed anywhere
+/// else, it goes to the pointer.
+pub fn start_drag(mon: usize, setting: Setting, x: f32, handle: Option<f32>) {
     let Some(app) = app() else { return };
-    let acc = app.flyout.wheel.get() + lines / lines_per_notch();
-    let notches = acc.trunc();
-    app.flyout.wheel.set(acc - notches);
-    if notches != 0.0 {
-        later(move |app| Flyout::nudge(app, mon, setting, notches as i64));
+    let pos = slider_pos(x);
+    let near = handle.filter(|h| ((pos - h) * ui::SLIDER_W).abs() <= 10.0);
+    let drag = Drag { mon, setting, at: near.unwrap_or(pos.clamp(0.0, 1.0)), grab: near.map_or(0.0, |h| pos - h) };
+    app.flyout.drag.set(Some(drag));
+    if near.is_none() {
+        drag_value(drag);
     }
+    app.flyout.invalidate();
+}
+
+/// The pointer moved to `x` with the button down.
+fn drag_to(x: f32, window: &mut Window) {
+    let Some((app, d)) = app().and_then(|a| a.flyout.drag().map(|d| (a, d))) else { return };
+    let d = Drag { at: (slider_pos(x) - d.grab).clamp(0.0, 1.0), ..d };
+    app.flyout.drag.set(Some(d));
+    window.refresh();
+    drag_value(d);
+}
+
+fn drag_value(d: Drag) {
+    let v = ui::slider_value(d.at, range_of(d.mon, d.setting));
+    later(move |app| app.set_value(d.mon, d.setting, v));
+}
+
+fn end_drag() {
+    if app().is_some_and(|a| a.flyout.drag.take().is_some()) {
+        later(|app| app.drag_ended());
+    }
+}
+
+/// Wheel notches over a slider: one step per notch, of the same share of every range.
+/// False if they are for the page: one that doesn't fit scrolls, and only the
+/// brightness sliders of the main page take the wheel then.
+pub fn wheel(mon: usize, setting: Setting, lines: f32) -> bool {
+    let Some(app) = app() else { return false };
+    let f = &app.flyout;
+    let scrolling = f.scrolled_at.get().is_some_and(|t| t.elapsed() < WHEEL_REST);
+    if f.scrolls() && (scrolling || f.page.get() != Page::Main) {
+        return false;
+    }
+    let notches = f.notches(lines);
+    if notches != 0 {
+        let step = tizen_core::settings::scale_step(notches, setting.range(), range_of(mon, setting));
+        later(move |app| Flyout::nudge(app, mon, setting, step));
+    }
+    true
 }
 
 /// Windows' "lines per wheel notch" setting (3 unless changed).
@@ -788,7 +931,7 @@ impl Panel {
         let activation = cx.observe_window_activation(window, |_, window, _| {
             if !window.is_window_active() {
                 later(|app| {
-                    if !app.flyout.reveal.get() {
+                    if !app.flyout.reveal.get() && !pinned() {
                         app.flyout.hide();
                     }
                 });
@@ -801,29 +944,67 @@ impl Panel {
     }
 }
 
+fn header_h(page: Page) -> f32 {
+    if let Page::Monitor(_) = page {
+        TOP_BAR_H + TABS_H
+    } else {
+        TOP_BAR_H
+    }
+}
+
+/// How tall a page is under its header, without drawing it. Call while a frame is laid
+/// out.
+fn content_h(app: &'static App, page: Page, window: &mut Window, cx: &mut gpui::App) -> f32 {
+    let mut ui = Ui::new(app.theme.get(), &app.flyout.next_focus, cx);
+    pages::content(app, &mut ui, page);
+    let items = ui.finish();
+    let mut el = div().w_full().flex().flex_col().children(items).into_any_element();
+    let room = gpui::size(AvailableSpace::Definite(px(WIDTH)), AvailableSpace::MinContent);
+    el.layout_as_root(room, window, cx).height.as_f32()
+}
+
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = crate::app::app() else { return div() };
         let f = &app.flyout;
         let t = app.theme.get();
-        let page = match f.page.get() {
+        let there = |page| match page {
             Page::Monitor(i) if i >= app.mons.borrow().len() => Page::Main,
             page => page,
         };
+        let (page, next) = (there(f.drawn.get()), there(f.page.get()));
         let scroll = -f.scroll.offset().y.as_f32();
         let mut head = Ui::new(t, &f.head_focus, cx);
         pages::header(f, app, &mut head, page, scroll > 0.5);
         let mut body = Ui::new(t, &f.body_focus, cx);
         pages::content(app, &mut body, page);
-        let header = if matches!(page, Page::Monitor(_)) { TOP_BAR_H + TABS_H } else { TOP_BAR_H };
+        let header = header_h(page);
+        // Another page was asked for: this one stays for a frame more, while that one is
+        // measured.
+        let measure = (next != page).then(|| {
+            canvas(
+                move |_, window, cx| {
+                    let Some(app) = crate::app::app() else { return };
+                    let f = &app.flyout;
+                    let h = header_h(next) + content_h(app, next, window, cx);
+                    send(Cmd::Turn(next, f.fitting(h, header_h(next))));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        });
 
         // A scroll indicator when the page doesn't fit.
         let view = window.viewport_size().height.as_f32() - header;
         let max = f.scroll.max_offset().y.as_f32();
+        f.bar_max.set(max);
+        // GPUI brings an offset past the end back later in the frame.
+        let at = scroll.min(max);
         let thumb = (max > 0.5 && view > 0.0).then(|| {
             let content = view + max;
             let h = (view * view / content).max(32.0);
-            let y = header + scroll / max * (view - h);
+            let y = header + at / max * (view - h);
             div()
                 .absolute()
                 .left(px(WIDTH - 7.0))
@@ -852,18 +1033,14 @@ impl Render for Panel {
             .track_scroll(&f.scroll)
             .on_scroll(move |ev, _, _| {
                 // A page that fits: the wheel changes the brightness instead.
-                if let (Page::Main, Some(app)) = (page, crate::app::app()) {
-                    if app.flyout.scroll.max_offset().y.as_f32() <= 0.5 {
-                        let lines = match ev.delta {
-                            ScrollDelta::Lines(p) => p.y,
-                            ScrollDelta::Pixels(p) => p.y.as_f32() / 40.0,
-                        };
-                        let acc = app.flyout.wheel.get() + lines / lines_per_notch();
-                        let notches = acc.trunc();
-                        app.flyout.wheel.set(acc - notches);
-                        if notches != 0.0 {
-                            later(move |app| app.adjust_all(Setting::Backlight, notches as i64));
-                        }
+                let Some(app) = crate::app::app() else { return };
+                let f = &app.flyout;
+                if f.scrolls() {
+                    f.scrolled_at.set(Some(Instant::now()));
+                } else if page == Page::Main {
+                    let notches = f.notches(ui::lines(ev.delta));
+                    if notches != 0 {
+                        later(move |app| app.adjust_all(Setting::Backlight, notches));
                     }
                 }
             })
@@ -873,22 +1050,20 @@ impl Render for Panel {
         let drags = canvas(
             |_, _, _| (),
             |_, _, window, _| {
-                window.on_mouse_event(|ev: &MouseMoveEvent, phase, _, _| {
-                    if phase != DispatchPhase::Bubble || ev.pressed_button != Some(MouseButton::Left) {
+                window.on_mouse_event(|ev: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Bubble || dragging().is_none() {
                         return;
                     }
-                    if let Some((mon, setting)) = dragging() {
-                        let v = slider_value(ev.position.x.as_f32(), range_of(mon, setting));
-                        later(move |app| app.set_value(mon, setting, v));
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        drag_to(ev.position.x.as_f32(), window);
+                    } else {
+                        // Let go somewhere else.
+                        end_drag();
                     }
                 });
                 window.on_mouse_event(|ev: &MouseUpEvent, phase, _, _| {
                     if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                        if let Some(app) = crate::app::app() {
-                            if app.flyout.drag.replace(None).is_some() {
-                                app.flyout.invalidate();
-                            }
-                        }
+                        end_drag();
                     }
                 });
             },
@@ -917,6 +1092,13 @@ impl Render for Panel {
                     panel_key(ev.keystroke.key.as_str(), &app.flyout);
                 }
             })
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), |_, _, _| {
+                later(|app| {
+                    if app.flyout.page.get() != Page::Main {
+                        app.flyout.back();
+                    }
+                })
+            })
             .on_mouse_down(MouseButton::Right, |_, _, _| {
                 later(|app| {
                     let p = cursor_pos();
@@ -926,6 +1108,7 @@ impl Render for Panel {
             .children(head.finish())
             .child(content)
             .children(thumb)
+            .children(measure)
             .child(drags)
     }
 }

@@ -149,8 +149,10 @@ page.
 
 **Left-click** the sun icon to open the panel:
 
-- **Main page:** a brightness slider per monitor. **Sync brightness** moves them together.
-  The bottom line shows the schedule or hotkeys and the version.
+- **Main page:** a brightness slider per monitor. **Sync brightness** moves them together. A
+  monitor that is off has a **Turn on** button instead. The bottom line shows the schedule or
+  hotkeys and the version. Moving a slider pauses the schedule until its next change;
+  **Resume** there takes it up again.
 - **A monitor's page** opens when you click its name:
   - **Picture:** contrast, sharpness, shadow detail, colour, tint, volume and mute.
   - **Mode and input:** picture mode, colour tone and input.
@@ -159,7 +161,8 @@ page.
     [DDC/CI monitors](#ddcci-monitors)).
   - A laptop's own screen has no page: brightness is all it has.
 - **Settings** (the gear):
-  - start with Windows, the schedule, and turning the monitors off and on with the PC;
+  - start with Windows, the hotkeys, the schedule, and turning the monitors off and on with
+    the PC;
   - all monitors on or off;
   - update checks and the release channel (see [Updates](#updates));
   - finding and pairing monitors, the settings file, the log, and **About**.
@@ -171,9 +174,9 @@ X and restart** when an update is waiting.
 | --- | --- |
 | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Brightness up or down by 3 (of 50, or the same share of another monitor's scale) on every monitor, from anywhere. Hold to keep going. |
 | <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>PgUp</kbd> <kbd>PgDn</kbd> | In the panel: brightness up or down by 1, or by the step. |
-| <kbd>Tab</kbd>, then <kbd>Enter</kbd> or <kbd>Space</kbd> | Move between controls, and use one. The arrow keys move a focused slider. |
-| <kbd>Esc</kbd> | Go back, or close the panel. |
-| Mouse wheel | Over a slider, moves it. Elsewhere on the main page, moves every monitor. |
+| <kbd>Tab</kbd>, then <kbd>Enter</kbd> or <kbd>Space</kbd> | Move between controls, and use one. The arrow keys move the slider you last clicked or moved to. |
+| <kbd>Esc</kbd>, or the mouse's back button | Go back. <kbd>Esc</kbd> on the main page closes the panel. |
+| Mouse wheel | Over a slider, moves it. Elsewhere on the main page, moves every monitor. A page too long for the panel scrolls instead (on the main page, except over a slider). |
 
 The hotkeys and the step can be changed in the [settings file](#configuration). The tray
 app reloads it when you save it.
@@ -334,7 +337,8 @@ Switching from beta back to stable never downgrades: you stay on your beta until
 stable release comes out.
 
 Automatic checks can be turned off in Settings, or with `check_updates = false`. **Check
-now** works either way. From the command line, `tizenctl update --check` only checks and
+now**, in Settings and About, works either way, and turns into **Update** when there is a new
+version. From the command line, `tizenctl update --check` only checks and
 `tizenctl update` installs; add `--channel beta` or `--channel stable` to override the
 channel once.
 
@@ -422,8 +426,8 @@ Switch the monitor to the PC's input (not Samsung Home), then pair again.
 
 <br>
 
-Turn off **Energy Saving Solution**, or check whether the picture mode or HDR locks
-brightness.
+The panel says so under the slider. Turn off **Energy Saving Solution**, or check whether the
+picture mode or HDR locks brightness.
 
 </details>
 

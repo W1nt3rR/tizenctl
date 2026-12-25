@@ -15,11 +15,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
-use crate::app::{app, cursor_pos};
+use crate::app::{app, cursor_pos, MonState};
 use crate::flyout::{ensure_gpu, frame, hwnd_of, monitor_at, release_later, send, set_client_rect};
 use crate::ui::{glyph, hsla, icon, progress, text, Type};
+use crate::worker::Field;
 
-const W: f32 = 320.0;
+const W: f32 = 380.0;
+/// Room for a monitor's name: DDC/CI ones are named by model, and two of a kind differ
+/// only in the number at the end.
+const NAME_W: f32 = 132.0;
 const ROW: f32 = 40.0;
 /// How long the indicator stays after the last hotkey press.
 const HIDE_AFTER: Duration = Duration::from_millis(1600);
@@ -31,6 +35,11 @@ pub enum Cmd {
     Refresh,
     /// Drawn off-screen: move it into view.
     Reveal,
+}
+
+/// The hotkeys do nothing to a monitor that isn't paired.
+fn listed(m: &MonState) -> bool {
+    !m.needs_pair
 }
 
 #[derive(Default)]
@@ -52,7 +61,7 @@ impl Osd {
 
     pub fn show(&self) {
         let Some(app) = app() else { return };
-        if app.mons.borrow().is_empty() {
+        if !app.mons.borrow().iter().any(listed) {
             return;
         }
         self.visible.set(true);
@@ -89,7 +98,7 @@ impl Osd {
 
     /// Where the indicator goes: centred near the bottom of the screen under the pointer.
     fn rect(&self) -> (i32, i32, i32, i32, i32) {
-        let n = app().map(|a| a.mons.borrow().len()).unwrap_or(1);
+        let n = app().map(|a| a.mons.borrow().iter().filter(|m| listed(m)).count()).unwrap_or(1);
         let (work, s, left) = monitor_at(cursor_pos());
         let (w, h) = ((W * s) as i32, (Self::height(n) * s) as i32);
         let x = (work.left + work.right - w) / 2;
@@ -172,6 +181,8 @@ impl Osd {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Opaque,
+            // Every frame, also while another window has the focus: it never has it.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let task = cx.update(|cx| cx.open_window(options, |_, cx| cx.new(|_| OsdView)));
@@ -195,22 +206,25 @@ impl Render for OsdView {
         let Some(app) = crate::app::app() else { return div() };
         let t = app.theme.get();
         let mons = app.mons.borrow();
-        let rows = mons.iter().map(|m| {
+        let rows = mons.iter().filter(|m| listed(m)).map(|m| {
             let v = m.values.get(&Setting::Backlight).copied().filter(|_| m.usable());
-            let label = if m.online == Some(false) || m.standby() {
+            let label = if m.online == Some(false) || m.standby() || m.doing().is_some() {
                 "off".to_string()
             } else {
                 v.map(|v| v.to_string()).unwrap_or_else(|| "…".into())
             };
             let pct = v.map_or(0, |v| tizen_core::settings::scale(v, m.range(Setting::Backlight), (0, 100)) as u8);
+            // The monitor refused the change: the bar went back, and this says why.
+            let refused = m.problem(Field::Level(Setting::Backlight)).is_some();
+            let (g, c) = if refused { (glyph::ERROR, t.error) } else { (glyph::SUN, t.on_surface_variant) };
             div()
                 .h(px(ROW))
                 .px(px(16.0))
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(icon(glyph::SUN, 20.0, 24.0, t.on_surface_variant))
-                .child(text(m.name.clone(), Type::LabelLarge, t.on_surface).w(px(76.0)).truncate())
+                .child(icon(g, 20.0, 24.0, c))
+                .child(text(m.name.clone(), Type::LabelLarge, t.on_surface).w(px(NAME_W)).truncate())
                 .child(div().flex_1().child(progress(pct, t.primary, t.secondary_container).h(px(8.0))))
                 .child(text(label, Type::LabelLarge, t.on_surface).w(px(32.0)).text_right())
         });

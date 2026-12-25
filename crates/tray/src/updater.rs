@@ -3,8 +3,9 @@
 //!
 //! With `check_updates` on, the first check runs a minute after start and then
 //! twice a day. A newer release shows a notification once, an "Update and
-//! restart" item at the top of the menu and a banner in the panel. "Check for
-//! updates now" opens the panel, whose banner shows the outcome.
+//! restart" item in the menu and a banner on the panel's main page. The Settings
+//! and About pages have a row for updates, where "Check now" shows its outcome and
+//! turns into the button that installs what it found.
 
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, SystemTime};
@@ -14,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::app::{App, BalloonAction};
 use crate::bus;
-use crate::ui::glyph;
+use crate::ui::{glyph, Kind};
 
 /// The update timer first fires this long after start, then every `TICK_MS`.
 pub const FIRST_TICK_MS: u32 = 60_000;
@@ -53,25 +54,28 @@ pub struct Banner {
     pub progress: Option<u8>,
 }
 
-/// The outcome of a check from the menu, shown in the panel until it closes:
-/// Windows can hide the notification (Do not disturb, notification settings).
-#[derive(Clone)]
-enum Note {
-    UpToDate,
-    CheckFailed(String),
+/// The state of updates, for a row in the panel.
+pub struct Status {
+    pub title: String,
+    pub detail: String,
+    pub error: bool,
+    /// Download progress in percent, in place of `detail`.
+    pub progress: Option<u8>,
+    /// What to do about it. None while there is nothing to do but wait.
+    pub button: Option<(&'static str, Kind)>,
 }
 
 #[derive(Default)]
 pub struct Updater {
     phase: Cell<Phase>,
-    /// The running check was started from the menu.
-    manual: Cell<bool>,
     /// The latest release, when it is newer than this build.
     available: RefCell<Option<Release>>,
     last_check: Cell<Option<SystemTime>>,
     notified: Cell<Option<Version>>,
-    failed: Cell<bool>,
-    note: RefCell<Option<Note>>,
+    /// Why the update failed.
+    failed: RefCell<Option<String>>,
+    /// Why the last check from the panel failed. Forgotten when the panel closes.
+    check_failed: RefCell<Option<String>>,
     /// The release channel changed during a check or an update: what that finds is
     /// for the old one, so look again once it is over.
     recheck: Cell<bool>,
@@ -103,15 +107,14 @@ impl Updater {
     }
 
     /// Looks for a new release in the background. A manual check always reports
-    /// back: in the panel, or with a notification when the panel is closed.
+    /// back: in the panel, or with a notification when it was closed meanwhile.
     pub fn check(&self, app: &App, manual: bool) {
         if self.busy() {
             return;
         }
         self.phase.set(Phase::Checking);
-        self.manual.set(manual);
         if manual {
-            *self.note.borrow_mut() = None;
+            *self.check_failed.borrow_mut() = None;
         }
         let channel = app.cfg.borrow().general.update_channel;
         std::thread::spawn(move || {
@@ -127,8 +130,6 @@ impl Updater {
             self.recheck.set(true);
             if self.phase.get() == Phase::Checking {
                 self.forget();
-                // The check it turns into was asked for: show it.
-                self.manual.set(true);
             }
             return;
         }
@@ -138,7 +139,7 @@ impl Updater {
 
     fn forget(&self) {
         *self.available.borrow_mut() = None;
-        self.failed.set(false);
+        *self.failed.borrow_mut() = None;
     }
 
     /// Checks the new channel, if it changed while the updater was busy.
@@ -159,7 +160,7 @@ impl Updater {
             return;
         }
         log!("updating to {}", release.version);
-        self.failed.set(false);
+        *self.failed.borrow_mut() = None;
         self.phase.set(Phase::Downloading(0));
         app.flyout.refit();
         std::thread::spawn(move || {
@@ -204,13 +205,13 @@ impl Updater {
         match ev {
             Event::Checked { result: Ok(release), manual } => {
                 self.last_check.set(Some(SystemTime::now()));
-                self.failed.set(false);
+                *self.failed.borrow_mut() = None;
                 let v = release.version;
+                let watching = manual && app.flyout.is_visible();
                 if release.is_newer() {
                     log!("update check: {v} is available (this is {current})");
                     *self.available.borrow_mut() = Some(release);
-                    if manual || self.notified.get() != Some(v) {
-                        self.notified.set(Some(v));
+                    if !watching && (manual || self.notified.get() != Some(v)) {
                         app.notify(
                             &format!("tizenctl {v} is available"),
                             &format!("You have {current}. Click here, then choose Update and restart."),
@@ -218,19 +219,17 @@ impl Updater {
                             BalloonAction::Update,
                         );
                     }
+                    self.notified.set(Some(v));
                 } else {
                     log!("update check: up to date ({current}; latest release {v})");
                     *self.available.borrow_mut() = None;
-                    if manual {
-                        *self.note.borrow_mut() = Some(Note::UpToDate);
-                        if !app.flyout.is_visible() {
-                            app.notify(
-                                "tizenctl is up to date",
-                                &format!("You have the latest version, {current}."),
-                                false,
-                                BalloonAction::None,
-                            );
-                        }
+                    if manual && !watching {
+                        app.notify(
+                            "tizenctl is up to date",
+                            &format!("You have the latest version, {current}."),
+                            false,
+                            BalloonAction::None,
+                        );
                     }
                 }
             }
@@ -238,8 +237,9 @@ impl Updater {
                 // Not counted as a check: the next hourly tick tries again.
                 log!("update check failed: {e}");
                 if manual {
-                    *self.note.borrow_mut() = Some(Note::CheckFailed(e.clone()));
-                    if !app.flyout.is_visible() {
+                    if app.flyout.is_visible() {
+                        *self.check_failed.borrow_mut() = Some(e);
+                    } else {
                         app.notify("Couldn't check for updates", &e, true, BalloonAction::None);
                     }
                 }
@@ -280,8 +280,10 @@ impl Updater {
     fn fail(&self, app: &App, e: String) {
         log!("update failed: {e}");
         self.phase.set(Phase::Idle);
-        self.failed.set(true);
-        app.notify("Update failed", &e, true, BalloonAction::None);
+        if !app.flyout.is_visible() {
+            app.notify("Update failed", &e, true, BalloonAction::None);
+        }
+        *self.failed.borrow_mut() = Some(e);
         self.recheck(app);
     }
 
@@ -303,48 +305,31 @@ impl Updater {
         }
     }
 
-    /// The panel closed: forget the outcome of a manual check.
+    /// The panel closed: forget that a check failed.
     pub fn dismiss(&self) {
-        *self.note.borrow_mut() = None;
+        *self.check_failed.borrow_mut() = None;
     }
 
+    /// The main page's card: an update that is waiting, under way or failed.
     pub fn banner(&self) -> Option<Banner> {
-        let banner = |icon, text: String, detail, button, error| {
-            Some(Banner { icon, text, detail, button, error, progress: None })
-        };
-        match self.phase.get() {
-            Phase::Downloading(p) => Some(Banner {
+        let v = self.available()?;
+        let banner = |icon, text, detail, button, error| Banner { icon, text, detail, button, error, progress: None };
+        Some(match (self.phase.get(), self.failed.borrow().clone()) {
+            (Phase::Downloading(p), _) => Banner {
                 progress: Some(p),
-                ..banner(glyph::DOWNLOAD, format!("Downloading the update… {p}%"), None, None, false)?
-            }),
-            Phase::Installing => banner(glyph::DOWNLOAD, "Installing the update…".into(), None, None, false),
-            Phase::Checking if self.manual.get() => {
-                banner(glyph::SYNC, "Checking for updates…".into(), None, None, false)
-            }
-            Phase::Idle | Phase::Checking => match (self.available(), self.note.borrow().clone()) {
-                (Some(v), _) if self.failed.get() => {
-                    banner(glyph::ERROR, format!("Updating to {v} failed"), None, Some("Try again"), true)
-                }
-                (Some(v), _) => banner(
-                    glyph::DOWNLOAD,
-                    format!("tizenctl {v} is available"),
-                    None,
-                    Some("Update and restart"),
-                    false,
-                ),
-                (None, Some(Note::UpToDate)) => {
-                    banner(glyph::CHECK, format!("tizenctl {} is up to date", Version::current()), None, None, false)
-                }
-                (None, Some(Note::CheckFailed(e))) => {
-                    banner(glyph::ERROR, "Couldn't check for updates".into(), Some(e), Some("Try again"), true)
-                }
-                (None, None) => None,
+                ..banner(glyph::DOWNLOAD, format!("Downloading {v}… {p}%"), None, None, false)
             },
-        }
+            (Phase::Installing, _) => banner(glyph::DOWNLOAD, format!("Installing {v}…"), None, None, false),
+            (_, Some(e)) => banner(glyph::ERROR, format!("Updating to {v} failed"), Some(e), Some("Try again"), true),
+            (_, None) => {
+                let text = format!("tizenctl {v} is available");
+                banner(glyph::DOWNLOAD, text, None, Some("Update and restart"), false)
+            }
+        })
     }
 
-    /// The banner's button: install the new release, or check again.
-    pub fn on_banner_click(&self, app: &App) {
+    /// The button of the banner or the row: install the new release, or look for one.
+    pub fn on_click(&self, app: &App) {
         if self.available().is_some() {
             self.start(app);
         } else {
@@ -353,20 +338,39 @@ impl Updater {
         app.flyout.refit();
     }
 
-    /// The state of updates for a list row: a headline and a second line.
-    pub fn status(&self) -> (String, Option<String>) {
-        let checked = self.last_check.get().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%H:%M"));
-        match (self.phase.get(), self.available()) {
-            (Phase::Checking, _) => ("Checking for updates…".into(), None),
-            (Phase::Downloading(p), _) => (format!("Downloading the update… {p}%"), None),
-            (Phase::Installing, _) => ("Installing the update…".into(), None),
-            (Phase::Idle, Some(v)) => {
-                (format!("Version {v} is available"), Some(format!("You have {}", Version::current())))
+    /// The state of updates for a row. Its button stays in the same place, and every
+    /// state is as tall, so that nothing moves under the pointer.
+    pub fn status(&self) -> Status {
+        let current = Version::current();
+        let row =
+            |title: String, detail: String, button| Status { title, detail, error: false, progress: None, button };
+        let version = self.available().map(|v| v.to_string()).unwrap_or_default();
+        match self.phase.get() {
+            Phase::Checking => return row("Checking for updates…".into(), format!("You have {current}"), None),
+            Phase::Downloading(p) => {
+                let title = format!("Downloading {version}… {p}%");
+                return Status { progress: Some(p), ..row(title, String::new(), None) };
             }
-            (Phase::Idle, None) => match checked {
-                Some(t) => ("Up to date".into(), Some(format!("Checked at {t}"))),
-                None => ("Not checked yet".into(), None),
-            },
+            Phase::Installing => {
+                return row(format!("Installing {version}…"), "tizenctl restarts when it is done".into(), None);
+            }
+            Phase::Idle => {}
+        }
+        let again = Some(("Try again", Kind::Tonal));
+        if let Some(e) = self.failed.borrow().clone() {
+            return Status { error: true, ..row("The update failed".into(), e, again) };
+        }
+        if self.available().is_some() {
+            let detail = format!("You have {current}");
+            return row(format!("{version} is available"), detail, Some(("Update", Kind::Filled)));
+        }
+        if let Some(e) = self.check_failed.borrow().clone() {
+            return Status { error: true, ..row("The check failed".into(), e, again) };
+        }
+        let check = Some(("Check now", Kind::Tonal));
+        match self.last_check.get().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%H:%M")) {
+            Some(t) => row("Up to date".into(), format!("{current}, checked at {t}"), check),
+            None => row("Not checked yet".into(), format!("You have {current}"), check),
         }
     }
 }

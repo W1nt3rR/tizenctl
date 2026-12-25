@@ -577,6 +577,8 @@ pub struct FakeDisplay {
     pub offline: std::sync::atomic::AtomicBool,
     /// Every write, in order.
     pub writes: Mutex<Vec<(u8, u32)>>,
+    /// How long each command takes. Real monitors need 50 to 150 ms.
+    pub delay: Duration,
 }
 
 impl FakeDisplay {
@@ -612,10 +614,12 @@ impl FakeDisplay {
             values: Mutex::new(values.iter().copied().collect()),
             offline: false.into(),
             writes: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
         }
     }
 
     fn check(&self) -> Result<()> {
+        std::thread::sleep(self.delay);
         if self.offline.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Ddc { display: "fake".into(), message: "no reply".into() });
         }

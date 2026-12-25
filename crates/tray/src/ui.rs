@@ -30,7 +30,6 @@ pub mod glyph {
     pub const BACK: &str = "\u{E72B}";
     pub const CHECK: &str = "\u{E73E}";
     pub const ERROR: &str = "\u{E783}";
-    pub const SYNC: &str = "\u{E895}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const LAUNCH: &str = "\u{E8A7}";
     pub const MONITOR: &str = "\u{E7F4}";
@@ -102,6 +101,7 @@ pub enum Type {
     BodyMedium,
     BodySmall,
     LabelLarge,
+    LabelMedium,
 }
 
 impl Type {
@@ -115,6 +115,7 @@ impl Type {
             Type::BodyMedium => (14.0, 20.0, false),
             Type::BodySmall => (12.0, 16.0, false),
             Type::LabelLarge => (14.0, 20.0, true),
+            Type::LabelMedium => (12.0, 16.0, true),
         }
     }
 }
@@ -258,16 +259,12 @@ impl<'s> Button<'s> {
 pub struct Opt<'s> {
     pub label: &'s str,
     pub selected: bool,
-    pub enabled: bool,
     pub hit: Hit,
 }
 
 impl<'s> Opt<'s> {
     pub fn new(label: &'s str, selected: bool, hit: Hit) -> Opt<'s> {
-        Opt { label, selected, enabled: true, hit }
-    }
-    pub fn enabled(self, enabled: bool) -> Opt<'s> {
-        Opt { enabled, ..self }
+        Opt { label, selected, hit }
     }
 }
 
@@ -308,8 +305,16 @@ pub struct Slider {
     pub mon: usize,
     pub setting: Setting,
     pub size: Size,
+    /// Moves along with any other slider of the same setting.
+    pub synced: bool,
     /// Drawn inside the track (medium size).
     pub icon: Option<&'static str>,
+}
+
+/// A text button in a line of small text.
+pub struct Link<'s> {
+    pub label: &'s str,
+    pub hit: Hit,
 }
 
 /// What a row shows at its right end.
@@ -341,11 +346,11 @@ pub struct Row<'s> {
     headline: String,
     title: bool,
     sub: Option<String>,
+    progress: Option<u8>,
     error: bool,
     trailing: Trailing<'s>,
     below: Below<'s>,
     hit: Option<Hit>,
-    enabled: bool,
 }
 
 impl<'s> Row<'s> {
@@ -355,11 +360,11 @@ impl<'s> Row<'s> {
             headline: headline.into(),
             title: false,
             sub: None,
+            progress: None,
             error: false,
             trailing: Trailing::None,
             below: Below::None,
             hit: None,
-            enabled: true,
         }
     }
     pub fn icon(self, icon: &'static str) -> Row<'s> {
@@ -373,9 +378,20 @@ impl<'s> Row<'s> {
         let s = s.into();
         Row { sub: (!s.is_empty()).then_some(s), ..self }
     }
+    /// A progress bar (in percent) in place of the supporting text.
+    pub fn progress(self, progress: Option<u8>) -> Row<'s> {
+        Row { progress, ..self }
+    }
     /// Supporting text in the error colour.
     pub fn error(self) -> Row<'s> {
         Row { error: true, ..self }
+    }
+    /// Says what went wrong, if something did, instead of the supporting text.
+    pub fn problem(self, problem: Option<&str>) -> Row<'s> {
+        match problem {
+            Some(p) => self.sub(p).error(),
+            None => self,
+        }
     }
     pub fn trailing(self, trailing: Trailing<'s>) -> Row<'s> {
         Row { trailing, ..self }
@@ -385,9 +401,6 @@ impl<'s> Row<'s> {
     }
     pub fn hit(self, hit: Hit) -> Row<'s> {
         Row { hit: Some(hit), ..self }
-    }
-    pub fn enabled(self, enabled: bool) -> Row<'s> {
-        Row { enabled, ..self }
     }
 }
 
@@ -408,10 +421,30 @@ pub struct Notice<'s> {
     pub button: Option<Button<'s>>,
 }
 
-/// The value a slider has at `x` (window DIPs).
-pub fn slider_value(x: f32, (lo, hi): (i64, i64)) -> i64 {
-    let f = ((x - SLIDER_X - 2.0) / (SLIDER_W - 4.0)).clamp(0.0, 1.0);
-    lo + (f * (hi - lo) as f32).round() as i64
+/// Width of a slider's handle.
+const HANDLE_W: f32 = 4.0;
+
+/// How far along a slider `x` (window DIPs) is: 0 to 1 on the track.
+pub fn slider_pos(x: f32) -> f32 {
+    (x - SLIDER_X - HANDLE_W / 2.0) / (SLIDER_W - HANDLE_W)
+}
+
+/// The value `pos` along a slider.
+pub fn slider_value(pos: f32, (lo, hi): (i64, i64)) -> i64 {
+    lo + (pos.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i64
+}
+
+/// How far along a slider a value is.
+fn value_pos(v: i64, (lo, hi): (i64, i64)) -> f32 {
+    ((v - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0)
+}
+
+/// A wheel movement in lines.
+pub fn lines(d: ScrollDelta) -> f32 {
+    match d {
+        ScrollDelta::Lines(p) => p.y,
+        ScrollDelta::Pixels(p) => p.y.as_f32() / 40.0,
+    }
 }
 
 // ---------- the page builder ----------
@@ -453,14 +486,6 @@ impl<'a> Ui<'a> {
 
     pub fn space(&mut self, h: f32) {
         self.push(div().h(px(h)).flex_shrink_0());
-    }
-
-    fn dim(&self, c: Color, enabled: bool) -> Color {
-        if enabled {
-            c
-        } else {
-            with_alpha(self.t.on_surface, DIM)
-        }
     }
 
     // ---------- page furniture ----------
@@ -549,17 +574,38 @@ impl<'a> Ui<'a> {
         )));
     }
 
-    /// Small text at both ends of a line.
-    pub fn footer(&mut self, left: &str, left_error: bool, right: &str) {
+    /// Small text at both ends of a line, and a text button.
+    pub fn footer(&mut self, left: &str, left_error: bool, link: Option<Link>, right: &str) {
         let t = self.t;
         let left_color = if left_error { t.error } else { t.on_surface_variant };
+        let left = line(left.to_string(), Type::BodySmall, left_color);
+        let link = link.map(|l| {
+            let id = self.id(l.hit);
+            let tab = self.tab(&id);
+            let el = div()
+                .id(id)
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .rounded_full()
+                .hover(move |s| s.bg(hsla(over(t.bg, t.primary, HOVER))))
+                .active(move |s| s.bg(hsla(over(t.bg, t.primary, PRESS))))
+                .child(text(l.label.to_string(), Type::LabelMedium, t.primary));
+            control(el, l.hit, t.secondary, tab)
+        });
         self.push(
             div()
                 .h(px(32.0))
+                .mt(px(-6.0))
+                .pb(px(4.0))
                 .px(px(MARGIN + 8.0))
                 .flex()
-                .gap(px(12.0))
-                .child(line(left.to_string(), Type::BodySmall, left_color).flex_1())
+                .items_center()
+                .gap(px(8.0))
+                .child(left.flex_1())
+                .children(link)
                 .child(text(right.to_string(), Type::BodySmall, t.on_surface_variant).flex_shrink_0()),
         );
     }
@@ -597,6 +643,13 @@ impl<'a> Ui<'a> {
     pub fn center_button(&mut self, b: Button) {
         let el = self.button(b);
         self.push(div().flex().justify_center().mb(px(24.0)).child(el));
+    }
+
+    /// Small text under a group, about what is in it.
+    pub fn note(&mut self, s: &str) {
+        let t = self.t;
+        let words = text(s.to_string(), Type::BodySmall, t.on_surface_variant);
+        self.push(div().mt(px(-8.0)).mb(px(16.0)).px(px(MARGIN + PAD)).child(words));
     }
 
     /// One centred line of small text.
@@ -658,16 +711,15 @@ impl<'a> Ui<'a> {
     fn row(&mut self, row: &Row, top: f32, bottom: f32) -> AnyElement {
         let t = self.t;
         let has_below = !matches!(row.below, Below::None);
-        let one_line = row.sub.is_none() && !has_below;
-        let row_hit = row.hit.filter(|_| row.enabled);
-        let fg = self.dim(t.on_surface, row.enabled);
-        let fg2 = self.dim(if row.error { t.error } else { t.on_surface_variant }, row.enabled);
-        let icon_c = self.dim(t.on_surface_variant, row.enabled);
+        let one_line = row.sub.is_none() && row.progress.is_none() && !has_below;
+        let fg = t.on_surface;
+        let fg2 = if row.error { t.error } else { t.on_surface_variant };
+        let icon_c = t.on_surface_variant;
         let group_name = SharedString::from(format!("row{}", self.ids + 1));
 
         let trailing: Option<AnyElement> = match &row.trailing {
             Trailing::None => None,
-            Trailing::Switch(on) => Some(switch(&t, *on, row.enabled, group_name.clone()).into_any_element()),
+            Trailing::Switch(on) => Some(switch(&t, *on, group_name.clone()).into_any_element()),
             Trailing::Chevron => Some(icon(glyph::CHEVRON_RIGHT, 16.0, 20.0, icon_c).into_any_element()),
             Trailing::Launch => Some(icon(glyph::LAUNCH, 16.0, 20.0, icon_c).into_any_element()),
             Trailing::Value(s) => Some(text(s.clone(), Type::LabelLarge, icon_c).flex_shrink_0().into_any_element()),
@@ -689,7 +741,11 @@ impl<'a> Ui<'a> {
             .flex()
             .flex_col()
             .child(line(row.headline.clone(), if row.title { Type::TitleMedium } else { Type::BodyLarge }, fg))
-            .children(row.sub.clone().map(|s| text(s, Type::BodyMedium, fg2)));
+            .children(match row.progress {
+                // As tall as a line of text.
+                Some(p) => Some(progress(p, t.primary, t.secondary_container).my(px(8.0))),
+                None => row.sub.clone().map(|s| text(s, Type::BodyMedium, fg2)),
+            });
         let head = div()
             .flex()
             .items_center()
@@ -728,7 +784,7 @@ impl<'a> Ui<'a> {
         let layer = move |r: f32| (hsla(over(t.card, t.on_surface, HOVER)), hsla(over(t.card, t.on_surface, PRESS)), r);
         if one_line {
             let inner = div().h(px(56.0)).flex().items_center().child(head.w_full());
-            return match row_hit {
+            return match row.hit {
                 Some(h) => {
                     let (hover, press, _) = layer(0.0);
                     let id = self.id(h);
@@ -749,7 +805,7 @@ impl<'a> Ui<'a> {
         }
         // With a control below, only the text part responds to the row's hit.
         let top_part = div().pt(px(10.0)).pb(px(if has_below { gap } else { bottom_pad - 2.0 })).child(head);
-        let top_part = match row_hit {
+        let top_part = match row.hit {
             Some(h) => {
                 let (hover, press, _) = layer(0.0);
                 let radius_b = if has_below { 0.0 } else { bottom };
@@ -778,11 +834,7 @@ impl<'a> Ui<'a> {
         let n = opts.len();
         let mut row = div().h(px(BUTTON_H)).flex().rounded_full().border_1().border_color(hsla(t.outline));
         for (k, o) in opts.iter().enumerate() {
-            let fg = match (o.selected, o.enabled) {
-                (true, true) => t.on_secondary_container,
-                (false, true) => t.on_surface,
-                _ => with_alpha(t.on_surface, DIM),
-            };
+            let fg = if o.selected { t.on_secondary_container } else { t.on_surface };
             let content = div()
                 .flex()
                 .items_center()
@@ -801,10 +853,8 @@ impl<'a> Ui<'a> {
                 .justify_center()
                 .when(k == 0, |d| d.rounded_l(px(r)))
                 .when(k + 1 == n, |d| d.rounded_r(px(r)))
-                .when(o.selected, |d| {
-                    d.bg(hsla(if o.enabled { t.secondary_container } else { with_alpha(t.on_surface, DIM_FILL) }))
-                })
-                .when(!o.selected && o.enabled, |d| {
+                .when(o.selected, |d| d.bg(hsla(t.secondary_container)))
+                .when(!o.selected, |d| {
                     d.hover(move |s| s.bg(hsla(over(t.card, t.on_surface, HOVER))))
                         .active(move |s| s.bg(hsla(over(t.card, t.on_surface, PRESS))))
                 })
@@ -812,8 +862,7 @@ impl<'a> Ui<'a> {
             if k > 0 {
                 row = row.child(div().w(px(1.0)).h_full().flex_shrink_0().bg(hsla(t.outline)));
             }
-            row =
-                row.child(if o.enabled && !o.selected { control(seg, o.hit, t.secondary, self.tab(&id)) } else { seg });
+            row = row.child(if o.selected { seg } else { control(seg, o.hit, t.secondary, self.tab(&id)) });
         }
         row
     }
@@ -826,33 +875,26 @@ impl<'a> Ui<'a> {
             let id = self.id(o.hit);
             let chip = div().id(id.clone()).h(px(CHIP_H)).flex().items_center().rounded(px(8.0));
             let chip = if o.selected {
-                let fill = if o.enabled { t.secondary_container } else { with_alpha(t.on_surface, DIM_FILL) };
-                let fg = if o.enabled { t.on_secondary_container } else { with_alpha(t.on_surface, DIM) };
+                let fg = t.on_secondary_container;
                 chip.pl(px(8.0))
                     .pr(px(16.0))
                     .gap(px(8.0))
-                    .bg(hsla(fill))
+                    .bg(hsla(t.secondary_container))
                     .child(icon(glyph::CHECK, 16.0, 18.0, fg))
                     .child(text(o.label.to_string(), Type::LabelLarge, fg))
             } else {
-                let line_c = if o.enabled { t.outline_variant } else { with_alpha(t.on_surface, DIM_FILL) };
-                let fg = self.dim(t.on_surface_variant, o.enabled);
-                let chip = chip.px(px(16.0)).border_1().border_color(hsla(line_c)).child(text(
+                let chip = chip.px(px(16.0)).border_1().border_color(hsla(t.outline_variant)).child(text(
                     o.label.to_string(),
                     Type::LabelLarge,
-                    fg,
+                    t.on_surface_variant,
                 ));
-                if o.enabled {
-                    outlined_control(
-                        chip.hover(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, HOVER))))
-                            .active(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, PRESS)))),
-                        o.hit,
-                        t.secondary,
-                        self.tab(&id),
-                    )
-                } else {
-                    chip
-                }
+                outlined_control(
+                    chip.hover(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, HOVER))))
+                        .active(move |s| s.bg(hsla(over(t.card, t.on_surface_variant, PRESS)))),
+                    o.hit,
+                    t.secondary,
+                    self.tab(&id),
+                )
             };
             set = set.child(chip);
         }
@@ -903,39 +945,28 @@ impl<'a> Ui<'a> {
 
 /// An on/off switch, 52 × 32: outlined with a small handle when off, filled with a
 /// large handle and a check mark when on. The handle grows while its row is pressed.
-fn switch(t: &Theme, on: bool, enabled: bool, group: SharedString) -> Div {
+fn switch(t: &Theme, on: bool, group: SharedString) -> Div {
     let track = div().w(px(52.0)).h(px(32.0)).flex_shrink_0().rounded_full().flex().items_center();
     if on {
-        let handle_c = if enabled { t.on_primary } else { t.card };
-        let check_c = if enabled { t.on_primary_container } else { with_alpha(t.on_surface, DIM) };
-        track
-            .bg(hsla(if enabled { t.primary } else { with_alpha(t.on_surface, DIM_FILL) }))
-            .justify_end()
-            .pr(px(4.0))
-            .child(
-                div()
-                    .id("switch-handle")
-                    .size(px(24.0))
-                    .rounded_full()
-                    .bg(hsla(handle_c))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .group_active(group, |s| s.size(px(28.0)).mr(px(-2.0)))
-                    .child(icon(glyph::CHECK, 12.0, 16.0, check_c)),
-            )
+        track.bg(hsla(t.primary)).justify_end().pr(px(4.0)).child(
+            div()
+                .id("switch-handle")
+                .size(px(24.0))
+                .rounded_full()
+                .bg(hsla(t.on_primary))
+                .flex()
+                .items_center()
+                .justify_center()
+                .group_active(group, |s| s.size(px(28.0)).mr(px(-2.0)))
+                .child(icon(glyph::CHECK, 12.0, 16.0, t.on_primary_container)),
+        )
     } else {
-        let (bg, line_c, handle) = if enabled {
-            (t.surface_highest, t.outline, t.outline)
-        } else {
-            (with_alpha(t.surface_highest, DIM_FILL), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
-        };
-        track.bg(hsla(bg)).border_2().border_color(hsla(line_c)).pl(px(6.0)).child(
+        track.bg(hsla(t.surface_highest)).border_2().border_color(hsla(t.outline)).pl(px(6.0)).child(
             div()
                 .id("switch-handle")
                 .size(px(16.0))
                 .rounded_full()
-                .bg(hsla(handle))
+                .bg(hsla(t.outline))
                 .group_active(group, |s| s.size(px(28.0)).ml(px(-6.0))),
         )
     }
@@ -970,7 +1001,6 @@ pub fn progress(pct: u8, active: Color, track: Color) -> Div {
 /// the end, and optionally an icon inside the track. Drag it, click it, roll the
 /// wheel over it, or focus it and use the arrow keys.
 fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
-    const HANDLE_W: f32 = 4.0;
     const INNER: f32 = 2.0;
     const SPACE: f32 = 6.0;
     const RING_W: f32 = 14.0;
@@ -982,9 +1012,11 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
     } else {
         (with_alpha(t.on_surface, DIM), with_alpha(t.on_surface, DIM_FILL), with_alpha(t.on_surface, DIM))
     };
-    let (lo, hi) = s.range;
-    let frac = s.value.map(|v| ((v - lo) as f32 / (hi - lo).max(1) as f32).clamp(0.0, 1.0));
-    let dragging = flyout::dragging() == Some((s.mon, s.setting));
+    // While it is dragged, the handle is where the pointer is; synced ones move along.
+    let drag = flyout::dragging().filter(|d| d.setting == s.setting && (d.mon == s.mon || s.synced));
+    let frac = s.value.map(|v| drag.map_or(value_pos(v, s.range), |d| d.at));
+    let dragging = drag.is_some_and(|d| d.mon == s.mon);
+    let focus = tab.handle.clone();
     let mut el = div().id(id).relative().w(px(w)).h(px(h)).flex_shrink_0();
     let track = |x0: f32, x1: f32| div().absolute().top(px(ty)).left(px(x0)).w(px((x1 - x0).max(0.0))).h(px(th));
     match frac.map(|f| HANDLE_W / 2.0 + f * (w - HANDLE_W)) {
@@ -1051,23 +1083,40 @@ fn slider(t: &Theme, s: Slider, id: ElementId, tab: Tab) -> Stateful<Div> {
     if !s.enabled {
         return el;
     }
-    let (mon, setting, range) = (s.mon, s.setting, s.range);
+    let (mon, setting) = (s.mon, s.setting);
     el.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
         cx.stop_propagation();
         window.prevent_default();
-        flyout::start_drag(mon, setting, slider_value(ev.position.x.as_f32(), range));
+        // The arrow keys go on from here.
+        window.focus(&focus, cx);
+        flyout::start_drag(mon, setting, ev.position.x.as_f32(), frac);
     })
     .on_scroll(move |ev, _, cx| {
-        cx.stop_propagation();
-        let notches = match ev.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => p.y.as_f32() / 40.0,
-        };
-        flyout::wheel(mon, setting, notches);
+        if flyout::wheel(mon, setting, lines(ev.delta)) {
+            cx.stop_propagation();
+        }
     })
     .on_key_down(move |ev, _, cx| {
         if flyout::slider_key(mon, setting, ev.keystroke.key.as_str()) {
             cx.stop_propagation();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slider_s_ends_are_its_range() {
+        for range in [(0, 50), (0, 100), (-15, 15)] {
+            assert_eq!(slider_value(slider_pos(SLIDER_X), range), range.0);
+            assert_eq!(slider_value(slider_pos(SLIDER_X + SLIDER_W), range), range.1);
+            for v in range.0..=range.1 {
+                assert_eq!(slider_value(value_pos(v, range), range), v);
+            }
+        }
+        // A range with one value.
+        assert_eq!(slider_value(value_pos(3, (3, 3)), (3, 3)), 3);
+    }
 }

@@ -29,11 +29,14 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
     workers for them. The first two are on, the third is offline and the fourth is not
     paired. It also adds "Demo DDC" and "Laptop screen" (`ddc::FakeDisplay`) with real
     workers, and doesn't look for real ones. `[[ddc]]` entries with the ids `DEMO` and
-    `LAPTOP` rename or hide them.
+    `LAPTOP` rename or hide them. These two answer as slowly as real monitors, so drag their
+    sliders to see late replies.
   - There is no DDC/CI monitor on the development PC (the G70Ds refuse it), so DDC/CI
     changes are tested against `FakeDisplay` and the demo, then released as a beta. It is a
     laptop, so its own screen can be tested, but only with the lid open: Windows leaves the
     screen out of the display configuration otherwise.
+  - `TIZENCTL_TRAY_PIN=1` keeps the panel open without the focus and doesn't take it, to try
+    it while the PC is in use.
   - `TIZENCTL_TRAY_THEME=light|dark` and `TIZENCTL_TRAY_SEED=RRGGBB` override the Windows
     mode and accent colour.
 - **Formatting:** run `cargo fmt --all` before committing. [rustfmt.toml](rustfmt.toml)
@@ -93,8 +96,8 @@ cargo build --workspace --release      # target\release\tizenctl.exe, tizenctl-t
 
 - `app.rs`: state, the hidden window, the message loop, power events, rediscovery,
   `Action` (everything the menu and the panel can do) and the short right-click menu.
-- `updater.rs`: update checks, the "Update and restart" flow and its banner and menu
-  text.
+- `updater.rs`: update checks, the "Update and restart" flow, its card on the main page,
+  its row in Settings and About, and its menu text.
 - `worker.rs`: one thread per monitor: `run` for IP Control, `run_ddc` for DDC/CI and
   laptop screens.
 - `bus.rs`: results from background threads (workers, rediscovery, updates), delivered
@@ -209,6 +212,16 @@ Code rules:
     `Runner`: one may be waiting for a monitor to wake, the other holds manual pauses.
   - Set a step with `Target::Rel`, so that a laptop screen with few levels moves
     (`Vcp::step`), and everything else with `Target::Abs`, so that it doesn't flicker.
+- **What the panel shows** (`MonState` in `app.rs`, `Message::asof` in `worker.rs`):
+  - A change shows at once; the monitor's reply comes 50 to 150 ms later, or after a minute
+    for power. Requests are numbered, and what a monitor said before it got the last change
+    to a field is ignored (`up_to_date`). Without that, sliders jump back while dragged.
+  - While a slider is dragged, its handle follows the pointer (`Drag::at`) and the monitor's
+    own value waits in `held` until it is let go. This covers synced sliders too.
+  - A full refresh takes about a second and starts when the panel opens. A waiting change
+    interrupts it, so check `waiting()` between two calls in it.
+  - A refused change stays visible next to its control (`MonState::problem`). Anything slow
+    says that it is under way (`Doing`).
 - **Tray UI:**
   - The right-click menu stays at Open, Settings, About and Exit (plus "Update to X and
     restart"). New features go in the panel: add an `Action` in `app.rs` and a `Row` (or
@@ -216,6 +229,12 @@ Code rules:
   - Follow Material 3. Take colours from `Theme` roles, never hard-coded values, and use
     the `ui::Type` scale. Build new controls in `ui.rs` with state layers and a focus
     ring.
+  - Nothing moves under the pointer: a control's outcome goes in its own row, in the space
+    that is already there (see `Updater::status`), not in a card at the top of the page. The
+    tabs of a monitor's page are all as tall as the tallest one so far.
+  - Only the main page's sliders may take the wheel from a page that scrolls.
+  - Another page is measured before it is drawn (`Cmd::Turn`), and a resized window is drawn
+    at once. Otherwise the wrong size flashes up.
   - The app and GPUI never call into each other directly. GPUI event handlers hand
     work to the app with `flyout::later`; the app reaches the windows through the
     `Flyout`/`Osd` methods, which send a `flyout::Cmd`. Win32 calls on GPUI windows

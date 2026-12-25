@@ -468,7 +468,7 @@ fn ddc_status(m: &Mon) -> R<Out> {
 
 fn tizen_status(m: &Monitor, d: &Device) -> R<Out> {
     let power = d.get_choice(Choice::Power)?;
-    let (all, tv) = d.read_all_with_tv().unwrap_or_default();
+    let (all, tv) = d.read_all_with_tv(&|| false).ok().flatten().unwrap_or_default();
     let ess = d.get_choice(Choice::EnergySaving).ok();
     let tone = d.get_choice(Choice::ColorTone).ok();
     let s = |k: &str| {

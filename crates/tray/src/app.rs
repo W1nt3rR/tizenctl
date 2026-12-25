@@ -31,7 +31,7 @@ use crate::flyout::{Flyout, Page};
 use crate::osd::Osd;
 use crate::theme::Theme;
 use crate::updater::{self, Updater};
-use crate::worker::{Event, Job, Message, SharedVcp, Worker};
+use crate::worker::{Event, Field, Job, Message, SharedVcp, Worker, POWER};
 use crate::{bus, hotkeys, icon, log};
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -52,6 +52,11 @@ const TIMER_REFRESH: usize = 3;
 const TIMER_UPDATE: usize = 4;
 /// One-shot: look for displays again, after displays changed or the PC woke.
 const TIMER_DISPLAYS: usize = 5;
+/// One-shot: the tray icon's tooltip is out of date.
+const TIMER_TOOLTIP: usize = 6;
+/// How long after a change that is. Telling the taskbar takes a while, too long to do
+/// at every step of a slider.
+const TOOLTIP_DELAY_MS: u32 = 200;
 /// The 60 s refresh also looks for displays every this many ticks, for
 /// monitors that were off (or had DDC/CI off) at the last look.
 const DETECT_EVERY: u32 = 5;
@@ -92,6 +97,36 @@ impl From<Link> for Kind {
     }
 }
 
+/// What a monitor is in the middle of, which can take a minute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    TurningOn,
+    TurningOff,
+    Restarting,
+}
+
+impl Doing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Doing::TurningOn => "Turning on…",
+            Doing::TurningOff => "Turning off…",
+            Doing::Restarting => "Restarting…",
+        }
+    }
+}
+
+/// A restarting monitor still answers for a moment, and is given up on after a while.
+const RESTART: std::ops::Range<Duration> = Duration::from_secs(15)..Duration::from_secs(120);
+
+/// Something that went wrong, for the panel.
+#[derive(Debug, Clone)]
+pub struct Problem {
+    /// What couldn't be changed. None if the monitor couldn't be read.
+    field: Option<Field>,
+    text: String,
+    at: Instant,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MonState {
     pub name: String,
@@ -111,9 +146,18 @@ pub struct MonState {
     pub color_tone: Option<String>,
     pub mute: Option<bool>,
     pub energy_saving: Option<String>,
-    pub error: Option<String>,
+    problem: Option<Problem>,
     pub needs_pair: bool,
     pub pair_warned: bool,
+    /// The number of the last request to change each thing. What the monitor said
+    /// before it got that one is out of date (see [`Message::asof`]).
+    sent: HashMap<Field, u64>,
+    /// What it has for a level whose slider is being dragged. The slider stays with
+    /// the pointer, and goes there once it is let go.
+    held: HashMap<Setting, i64>,
+    doing: Option<(Doing, Instant)>,
+    /// A full refresh is under way.
+    reading: bool,
 }
 
 impl MonState {
@@ -125,7 +169,67 @@ impl MonState {
 
     /// Whether its settings can be read and changed now.
     pub fn usable(&self) -> bool {
-        self.online != Some(false) && !self.needs_pair && !self.standby()
+        self.online != Some(false) && !self.needs_pair && !self.standby() && self.doing().is_none()
+    }
+
+    pub fn doing(&self) -> Option<Doing> {
+        let (d, since) = self.doing?;
+        (d != Doing::Restarting || since.elapsed() < RESTART.end).then_some(d)
+    }
+
+    /// What went wrong when `field` was last changed (or read, for None).
+    pub fn problem(&self, field: impl Into<Option<Field>>) -> Option<&str> {
+        let field = field.into();
+        self.problem.as_ref().filter(|p| p.field == field).map(|p| p.text.as_str())
+    }
+
+    /// `field` was changed: what went wrong before is over. Other problems stay long
+    /// enough to be read.
+    fn worked(&mut self, field: Option<Field>) {
+        if self.problem.as_ref().is_some_and(|p| p.field == field || p.at.elapsed() > Duration::from_secs(10)) {
+            self.problem = None;
+        }
+    }
+
+    /// Whether news up to request `asof` includes the last change to `field`.
+    fn up_to_date(&self, field: Field, asof: u64) -> bool {
+        self.sent.get(&field).is_none_or(|n| asof >= *n)
+    }
+
+    /// The monitor says it has this level. `dragged`: the user is moving its slider.
+    fn heard_level(&mut self, s: Setting, v: i64, asof: u64, dragged: bool) {
+        if !self.up_to_date(Field::Level(s), asof) {
+            return;
+        }
+        if dragged {
+            self.held.insert(s, v);
+        } else {
+            self.values.insert(s, v);
+        }
+    }
+
+    fn heard_choice(&mut self, c: Choice, v: Option<String>, asof: u64) {
+        if self.up_to_date(Field::Choice(c), asof) {
+            self.set_choice(c, v);
+        }
+    }
+
+    fn set_choice(&mut self, c: Choice, v: Option<String>) {
+        match c {
+            Choice::Input => self.input = v,
+            Choice::PictureMode => self.picture_mode = v,
+            Choice::ColorTone => self.color_tone = v,
+            Choice::Power => self.power = v,
+            Choice::Mute => self.mute = v.map(|v| v == "muteOn"),
+            Choice::EnergySaving => self.energy_saving = v,
+        }
+    }
+
+    /// It got a new worker: nothing the old one was doing will be reported.
+    fn new_worker(&mut self) {
+        self.doing = None;
+        self.reading = false;
+        self.held.clear();
     }
 
     pub fn is_tizen(&self) -> bool {
@@ -189,7 +293,6 @@ pub enum Action {
     /// Monitor, what, index into [`App::choices`].
     Choose(usize, Choice, usize),
     Update,
-    CheckUpdates,
     ToggleCheckUpdates,
     Channel(Channel),
     ReleaseNotes,
@@ -231,6 +334,8 @@ pub struct App {
     detecting: Cell<bool>,
     detect_again: Cell<bool>,
     detected_once: Cell<bool>,
+    /// When the last full refresh was over.
+    read_at: Cell<Option<chrono::DateTime<chrono::Local>>>,
     refresh_ticks: Cell<u32>,
     pub theme: Cell<Theme>,
     icon: Cell<HICON>,
@@ -290,6 +395,7 @@ impl App {
             detecting: Cell::new(false),
             detect_again: Cell::new(false),
             detected_once: Cell::new(false),
+            read_at: Cell::new(None),
             refresh_ticks: Cell::new(0),
             theme: Cell::new(theme),
             icon: Cell::new(HICON::default()),
@@ -348,6 +454,7 @@ impl App {
             let old: Vec<MonState> = mons.drain(..samsung).collect();
             for (i, m) in cfg.monitors.iter().enumerate() {
                 let mut st = old.iter().find(|o| o.name.eq_ignore_ascii_case(&m.name)).cloned().unwrap_or_default();
+                st.new_worker();
                 st.name = m.name.clone();
                 st.needs_pair = !m.is_paired();
                 st.pair_warned = st.needs_pair;
@@ -451,7 +558,7 @@ impl App {
             nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
         }
-        self.update_tooltip();
+        self.write_tooltip();
     }
 
     pub fn remove_tray_icon(&self) {
@@ -480,7 +587,12 @@ impl App {
         }
     }
 
+    /// Values changed: the tooltip and the icon follow once they stop changing.
     fn update_tooltip(&self) {
+        unsafe { SetTimer(Some(self.hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None) };
+    }
+
+    fn write_tooltip(&self) {
         let text = {
             let mons = self.mons.borrow();
             let parts: Vec<String> = mons
@@ -492,6 +604,8 @@ impl App {
                         "offline".to_string()
                     } else if m.standby() {
                         "off".to_string()
+                    } else if m.doing().is_some() {
+                        "…".to_string()
                     } else {
                         m.values.get(&Setting::Backlight).map(|v| v.to_string()).unwrap_or_else(|| "…".into())
                     };
@@ -501,7 +615,7 @@ impl App {
             if parts.is_empty() {
                 "Monitor brightness: no monitors set up".to_string()
             } else {
-                format!("Monitor brightness\n{}", parts.join(" · "))
+                format!("Monitor brightness\n{}", parts.join("\n"))
             }
         };
         let mut nid = self.nid();
@@ -559,6 +673,7 @@ impl App {
 
     fn register_hotkeys(&self, cfg: &Config) {
         let mut problems = Vec::new();
+        let mut taken = Vec::new();
         for (id, spec) in [(HOTKEY_UP, &cfg.general.hotkey_up), (HOTKEY_DOWN, &cfg.general.hotkey_down)] {
             unsafe {
                 let _ = UnregisterHotKey(Some(self.hwnd), id);
@@ -570,11 +685,15 @@ impl App {
                 Ok(hk) => {
                     // No MOD_NOREPEAT: holding the keys repeats, and the worker coalesces.
                     if unsafe { RegisterHotKey(Some(self.hwnd), id, hk.mods, hk.vk) }.is_err() {
-                        problems.push(format!("{spec} is already used by another app"));
+                        taken.push(spec.trim());
                     }
                 }
                 Err(e) => problems.push(e),
             }
+        }
+        if !taken.is_empty() {
+            let verb = if taken.len() == 1 { "is" } else { "are" };
+            problems.push(format!("{} {verb} already used by another app", taken.join(" and ")));
         }
         let p = (!problems.is_empty()).then(|| problems.join("; "));
         if let Some(p) = &p {
@@ -608,7 +727,7 @@ impl App {
         {
             let mut mons = self.mons.borrow_mut();
             let Some(m) = mons.get_mut(i) else { return };
-            if m.needs_pair {
+            if m.needs_pair || m.doing().is_some() {
                 return;
             }
             if m.standby() {
@@ -661,8 +780,29 @@ impl App {
 
     fn send(&self, i: usize, s: Setting, t: Target) {
         if let Some(Some(w)) = self.workers.borrow().get(i) {
-            w.set(s, t);
+            let n = w.set(s, t);
+            if let Some(m) = self.mons.borrow_mut().get_mut(i) {
+                m.sent.insert(Field::Level(s), n);
+                m.held.remove(&s);
+            }
         }
+    }
+
+    /// Whether the user is moving monitor `i`'s slider for `s`, or one synced with it.
+    fn dragged(&self, i: usize, s: Setting) -> bool {
+        self.flyout.drag().is_some_and(|d| {
+            d.setting == s && (d.mon == i || (s == Setting::Backlight && self.cfg.borrow().general.link))
+        })
+    }
+
+    /// A slider was let go: show what the monitors made of it (a laptop screen may only
+    /// have some of the levels, and a monitor can refuse a change).
+    pub fn drag_ended(&self) {
+        for m in self.mons.borrow_mut().iter_mut() {
+            m.values.extend(m.held.drain());
+        }
+        self.update_tooltip();
+        self.flyout.invalidate();
     }
 
     fn after_user_change(&self, i: usize, s: Setting) {
@@ -679,21 +819,37 @@ impl App {
         self.osd.refresh();
     }
 
-    pub fn job(&self, i: usize, j: Job) {
-        if let Some(Some(w)) = self.workers.borrow().get(i) {
-            w.job(j);
+    /// Queues a job for monitor `i`. Returns the number of the request (none for a
+    /// demo monitor).
+    fn job(&self, i: usize, j: Job) -> Option<u64> {
+        let full = matches!(j, Job::RefreshFull);
+        let n = self.workers.borrow().get(i)?.as_ref()?.job(j);
+        if let (true, Some(m)) = (full, self.mons.borrow_mut().get_mut(i)) {
+            m.reading = true;
         }
+        Some(n)
     }
 
     pub fn refresh_all(&self, full: bool) {
-        for w in self.workers.borrow().iter().flatten() {
-            w.job(if full { Job::RefreshFull } else { Job::RefreshQuick });
+        let n = self.workers.borrow().len();
+        for i in 0..n {
+            self.job(i, if full { Job::RefreshFull } else { Job::RefreshQuick });
         }
+    }
+
+    /// Whether monitors are being read or looked for.
+    pub fn reading(&self) -> bool {
+        self.detecting.get() || self.mons.borrow().iter().any(|m| m.reading)
+    }
+
+    pub fn read_at(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        self.read_at.get()
     }
 
     /// Someone is about to look at the panel: read everything, and look for displays
     /// that were off or not there before.
     pub fn look_again(&self) {
+        self.mons.borrow_mut().iter_mut().for_each(|m| m.problem = None);
         self.refresh_all(true);
         self.detect_displays();
     }
@@ -816,76 +972,112 @@ impl App {
             let mut mons = self.mons.borrow_mut();
             let Some(m) = mons.get_mut(i) else { return };
             let was_standby = m.standby();
-            let ok = !matches!(msg.event, Event::Error { .. });
-            if ok {
+            let switched_on = matches!(&msg.event, Event::PowerDone(p) if p == "powerOn");
+            let asof = msg.asof;
+            if !matches!(msg.event, Event::Error(_) | Event::Refreshed) {
                 if m.online == Some(false) {
                     log!("{}: back online", m.name);
                     came_back = true;
                 }
                 m.online = Some(true);
                 m.offline_since = None;
-                m.error = None;
                 m.needs_pair = false;
                 m.pair_warned = false;
+                if m.doing.is_some_and(|(d, since)| d == Doing::Restarting && since.elapsed() > RESTART.start) {
+                    m.doing = None;
+                }
             }
             match msg.event {
                 Event::Snapshot(s) => {
-                    for (k, v) in s.values {
-                        m.values.insert(k, v);
-                    }
+                    m.worked(None);
                     m.ranges.extend(s.ranges);
-                    m.power = s.power;
-                    m.input = s.input;
-                    m.picture_mode = s.picture_mode;
-                    m.color_tone = s.color_tone;
-                    m.mute = s.mute;
+                    for (k, v) in s.values {
+                        m.heard_level(k, v, asof, self.dragged(i, k));
+                    }
+                    m.heard_choice(Choice::Power, s.power, asof);
+                    m.heard_choice(Choice::Input, s.input, asof);
+                    m.heard_choice(Choice::PictureMode, s.picture_mode, asof);
+                    m.heard_choice(Choice::ColorTone, s.color_tone, asof);
+                    if m.up_to_date(Field::Choice(Choice::Mute), asof) {
+                        m.mute = s.mute;
+                    }
                     m.energy_saving = s.energy_saving;
                 }
                 Event::Value(s, v) => {
-                    m.values.insert(s, v);
+                    m.worked(Some(Field::Level(s)));
+                    m.heard_level(s, v, asof, self.dragged(i, s));
                 }
-                Event::Choice(c, v) => match c {
-                    Choice::Input => m.input = Some(v),
-                    Choice::PictureMode => m.picture_mode = Some(v),
-                    Choice::ColorTone => m.color_tone = Some(v),
-                    Choice::Power => m.power = Some(v),
-                    Choice::Mute => m.mute = Some(v == "muteOn"),
-                    Choice::EnergySaving => m.energy_saving = Some(v),
-                },
-                Event::Mute(on) => m.mute = Some(on),
-                Event::PowerDone(p) => m.power = Some(p),
-                Event::Error { what, err, offline, unauthorized, refused } => {
+                Event::Read(s, v) => {
+                    m.worked(None);
+                    m.heard_level(s, v, asof, self.dragged(i, s));
+                }
+                // Refreshes read the power state too, so it says nothing about a change.
+                Event::Choice(Choice::Power, v) => m.heard_choice(Choice::Power, Some(v), asof),
+                Event::Choice(c, v) => {
+                    m.worked(Some(Field::Choice(c)));
+                    m.heard_choice(c, Some(v), asof);
+                }
+                Event::Mute(on) => {
+                    m.worked(Some(Field::Choice(Choice::Mute)));
+                    if m.up_to_date(Field::Choice(Choice::Mute), asof) {
+                        m.mute = Some(on);
+                    }
+                }
+                Event::PowerDone(p) => {
+                    m.worked(Some(POWER));
+                    if m.up_to_date(POWER, asof) {
+                        m.doing = None;
+                        m.power = Some(p);
+                    }
+                }
+                Event::Restarting => {
+                    m.worked(Some(POWER));
+                    m.doing = Some((Doing::Restarting, Instant::now()));
+                    m.power = None;
+                }
+                Event::Refreshed => {
+                    m.reading = false;
+                    self.read_at.set(Some(chrono::Local::now()));
+                }
+                Event::Error(f) => {
+                    let newest = f.field.is_none_or(|x| m.up_to_date(x, asof));
                     // The schedule marks a value applied when it sends it. Unless the
                     // monitor refused it outright, let the next tick send it again.
-                    if what == Setting::Backlight.name() && !refused {
+                    if f.field == Some(Field::Level(Setting::Backlight)) && !f.refused {
                         retry_schedule = Some(m.name.clone());
                     }
-                    if offline {
+                    if f.field == Some(POWER) && newest {
+                        m.doing = None;
+                    }
+                    if f.offline {
                         if m.online != Some(false) {
-                            log!("{}: offline ({err})", m.name);
+                            log!("{}: offline ({})", m.name, f.err);
                             m.offline_since = Some(Instant::now());
                             lost_display = !m.is_tizen();
                         }
                         m.online = Some(false);
-                    } else if unauthorized {
+                    } else if f.unauthorized {
                         m.needs_pair = true;
                         if !m.pair_warned {
                             m.pair_warned = true;
                             warn_pair = Some(m.name.clone());
                         }
                     } else {
-                        log!("{}: {what}: {err}", m.name);
-                        m.error = Some(if refused && what == "backlight" && m.energy_saving.as_deref() == Some("On") {
-                            "Brightness locked by Energy Saving Solution (turn it off on the monitor)".to_string()
-                        } else if refused {
-                            format!("{what} refused in the current mode")
-                        } else {
-                            format!("{what}: {err}")
-                        });
+                        log!("{}: {}: {}", m.name, f.what, f.err);
+                        if newest {
+                            let locked = f.refused && m.energy_saving.as_deref() == Some("On");
+                            let text = problem_text(f.field, &f.what, &f.err, f.refused, locked);
+                            m.problem = Some(Problem { field: f.field, text, at: Instant::now() });
+                        }
+                    }
+                    match (f.field, f.level, f.choice) {
+                        (Some(Field::Level(s)), Some(v), _) => m.heard_level(s, v, asof, self.dragged(i, s)),
+                        (Some(Field::Choice(c)), _, v @ Some(_)) => m.heard_choice(c, v, asof),
+                        _ => {}
                     }
                 }
             }
-            woke = was_standby && !m.standby() && m.online == Some(true);
+            woke = (was_standby || switched_on) && !m.standby() && m.online == Some(true);
         }
         if let Some(name) = retry_schedule {
             self.runner.borrow_mut().forget(&name);
@@ -957,6 +1149,15 @@ impl App {
         self.mons.borrow().iter().any(|m| runner.is_paused(&m.name, now))
     }
 
+    /// It would run now, if a manual change hadn't paused it.
+    pub fn schedule_on_hold(&self) -> bool {
+        let on = {
+            let cfg = self.cfg.borrow();
+            cfg.schedule.enabled && !cfg.schedule.entries.is_empty()
+        };
+        on && self.schedule_paused()
+    }
+
     pub fn schedule_status(&self) -> Option<String> {
         let cfg = self.cfg.borrow();
         if cfg.schedule.entries.is_empty() {
@@ -977,22 +1178,27 @@ impl App {
         // first one the schedule has entries for: some may name only one monitor.
         let (who, plan) =
             paused.iter().chain(&names).find_map(|n| cfg.schedule.plan(&now, loc, n).map(|p| (n.clone(), p)))?;
-        let next = plan.next.map(|n| {
-            // The next entry's own value, not the start of its fade.
-            let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &who).map(|p| p.target);
-            format!("next {}{}", n.format("%H:%M"), later.map(|v| format!(" → {v}")).unwrap_or_default())
+        // One that is off doesn't count: the schedule skips it anyway.
+        let running = self.mons.borrow().iter().any(|m| m.usable() && !paused.contains(&m.name));
+        let paused = paused.contains(&who).then(|| match (running, paused.len()) {
+            (false, _) => "Schedule paused".to_string(),
+            (true, 1) => format!("Schedule paused for {who}"),
+            (true, _) => "Schedule partly paused".to_string(),
         });
+        if let Some(paused) = paused {
+            return Some(match plan.next {
+                Some(n) => format!("{paused} until {}", n.format("%H:%M")),
+                None => paused,
+            });
+        }
         let base = if plan.fading { format!("Schedule fading to {}", plan.target) } else { "Schedule on".to_string() };
-        let paused_label = if paused.len() < names.len() {
-            format!("Schedule paused for {}", paused.join(", "))
-        } else {
-            "Schedule paused".to_string()
-        };
-        Some(match (paused.contains(&who), next) {
-            (false, Some(n)) => format!("{base} · {n}"),
-            (false, None) => base,
-            (true, Some(n)) => format!("{paused_label} · resumes {n}"),
-            (true, None) => paused_label,
+        Some(match plan.next {
+            Some(n) => {
+                // The next entry's own value, not the start of its fade.
+                let later = cfg.schedule.plan(&(n + chrono::Duration::seconds(1)), loc, &who).map(|p| p.target);
+                format!("{base} · next {}{}", n.format("%H:%M"), later.map(|v| format!(" → {v}")).unwrap_or_default())
+            }
+            None => base,
         })
     }
 
@@ -1025,13 +1231,35 @@ impl App {
     /// back when the PC wakes. The panel's buttons switch them too.
     fn power_all(&self, on: bool, why: &str, ddc_too: bool) {
         log!("power {} all monitors ({why})", if on { "on" } else { "off" });
-        let wol = self.cfg.borrow().general.wake_on_lan;
         let targets: Vec<usize> = {
             let mons = self.mons.borrow();
             (0..mons.len()).filter(|&i| mons[i].is_tizen() || (ddc_too && mons[i].has(Choice::Power))).collect()
         };
         for i in targets {
-            self.job(i, if on { Job::PowerOn { wol } } else { Job::PowerOff });
+            self.power(i, on);
+        }
+    }
+
+    /// Switches monitor `i` on or off. The panel says so until it is done.
+    fn power(&self, i: usize, on: bool) {
+        let wol = self.cfg.borrow().general.wake_on_lan;
+        let Some(n) = self.job(i, if on { Job::PowerOn { wol } } else { Job::PowerOff }) else { return };
+        if let Some(m) = self.mons.borrow_mut().get_mut(i) {
+            m.sent.insert(POWER, n);
+            // Nothing to wait for if it is on already.
+            if !(on && m.usable()) {
+                m.doing = Some((if on { Doing::TurningOn } else { Doing::TurningOff }, Instant::now()));
+            }
+        }
+    }
+
+    /// Changes a list setting or mute. The panel shows it at once; if the monitor
+    /// doesn't take it, the worker says what it has instead.
+    fn choose(&self, i: usize, c: Choice, value: String, job: Job) {
+        let Some(n) = self.job(i, job) else { return };
+        if let Some(m) = self.mons.borrow_mut().get_mut(i) {
+            m.sent.insert(Field::Choice(c), n);
+            m.set_choice(c, Some(value));
         }
     }
 
@@ -1194,7 +1422,7 @@ impl App {
                 .into_iter()
                 .map(|v| {
                     let current = st.input.as_deref().is_some_and(|c| same_name(c, &v));
-                    item(v.clone(), v, current)
+                    item(v.clone(), input_label(&v), current)
                 })
                 .collect(),
             Choice::PictureMode => {
@@ -1293,19 +1521,21 @@ impl App {
             },
             Action::AllOn => self.power_all(true, "panel", true),
             Action::AllOff => self.power_all(false, "panel", true),
-            Action::PowerOn(i) => {
-                let wol = self.cfg.borrow().general.wake_on_lan;
-                self.job(i, Job::PowerOn { wol });
+            Action::PowerOn(i) => self.power(i, true),
+            Action::PowerOff(i) => self.power(i, false),
+            Action::Reboot(i) => {
+                if let (Some(n), Some(m)) = (self.job(i, Job::Reboot), self.mons.borrow_mut().get_mut(i)) {
+                    m.sent.insert(POWER, n);
+                    m.doing = Some((Doing::Restarting, Instant::now()));
+                }
             }
-            Action::PowerOff(i) => self.job(i, Job::PowerOff),
-            Action::Reboot(i) => self.job(i, Job::Reboot),
             Action::MuteToggle(i) => {
-                let m = self.mons.borrow().get(i).and_then(|m| m.mute).unwrap_or(false);
-                self.job(i, Job::Mute(!m));
+                let on = !self.mons.borrow().get(i).and_then(|m| m.mute).unwrap_or(false);
+                self.choose(i, Choice::Mute, if on { "muteOn" } else { "muteOff" }.into(), Job::Mute(on));
             }
             Action::Choose(i, c, k) => {
                 let Some(item) = self.choices(i, c).into_iter().nth(k) else { return };
-                self.job(i, Job::SetChoice(c, item.value));
+                self.choose(i, c, item.value.clone(), Job::SetChoice(c, item.value));
                 let ddc = self.mons.borrow().get(i).is_some_and(|m| m.kind == Kind::Ddc);
                 if ddc || matches!(c, Choice::PictureMode | Choice::Input) {
                     // Backlight is stored per picture mode, and picture settings can
@@ -1317,11 +1547,6 @@ impl App {
                 self.updater.start(self);
                 self.show_panel();
             }
-            Action::CheckUpdates => {
-                // The panel shows the outcome; Windows may hide the notification.
-                self.updater.check(self, true);
-                self.show_panel();
-            }
             Action::ToggleCheckUpdates => {
                 let on = !self.cfg.borrow().general.check_updates;
                 self.update_config(|c| c.general.check_updates = on);
@@ -1331,7 +1556,6 @@ impl App {
                 if self.cfg.borrow().general.update_channel != ch {
                     self.update_config(|c| c.general.update_channel = ch);
                     self.updater.channel_changed(self);
-                    self.show_panel();
                 }
             }
             Action::ReleaseNotes => open_url(&self.updater.page()),
@@ -1411,9 +1635,11 @@ fn demo_displays(cfg: &Config) -> Vec<DdcDisplay> {
     ddc::name_displays(infos, cfg)
         .into_iter()
         .map(|info| {
-            let fake = if info.link == Link::Ddc { ddc::FakeDisplay::new() } else { ddc::FakeDisplay::laptop() };
+            let mut fake = if info.link == Link::Ddc { ddc::FakeDisplay::new() } else { ddc::FakeDisplay::laptop() };
             let caps = Caps::parse(&fake.capabilities().unwrap_or_default());
             let brightness = ddc::get_level(&fake, Setting::Backlight).ok();
+            // As slow as a real monitor, or the panel's waits wouldn't show.
+            fake.delay = Duration::from_millis(130);
             DdcDisplay { info, brightness, vcp: Arc::new(fake), caps, caps_read: Instant::now() }
         })
         .collect()
@@ -1434,8 +1660,9 @@ fn merge_displays(
             let new = known.is_none();
             let (mut st, worker) = match known {
                 Some((b, st, w)) if b.caps == d.caps => (st, w),
-                Some((_, st, w)) => {
+                Some((_, mut st, w)) => {
                     w.into_iter().for_each(Worker::stop);
+                    st.new_worker();
                     (st, None)
                 }
                 None => (MonState::default(), None),
@@ -1481,6 +1708,34 @@ fn ddc_lists(caps: &Caps) -> HashMap<Choice, Vec<String>> {
             (c, values)
         })
         .collect()
+}
+
+/// What to tell the user when a change (or, for None, a refresh) didn't work. `locked`:
+/// Energy Saving Solution is on, which keeps the brightness to itself.
+fn problem_text(field: Option<Field>, what: &str, err: &str, refused: bool, locked: bool) -> String {
+    match (field, what) {
+        (Some(Field::Level(Setting::Backlight)), _) if locked => LOCKED.to_string(),
+        (Some(POWER), "power on") => format!("Couldn't turn it on: {err}"),
+        (Some(POWER), "power off") => format!("Couldn't turn it off: {err}"),
+        (Some(POWER), _) => format!("Couldn't restart it: {err}"),
+        (Some(_), _) if refused => "Not allowed in its current mode".to_string(),
+        (Some(_), _) => format!("Couldn't change it: {err}"),
+        (None, _) => format!("Couldn't read it: {err}"),
+    }
+}
+
+/// Why the brightness doesn't move while Energy Saving Solution is on.
+pub const LOCKED: &str = "Locked by Energy Saving Solution. Turn it off on the monitor.";
+
+/// A Samsung input's name as it is usually written.
+fn input_label(v: &str) -> String {
+    if same_name(v, "displayport") {
+        return "DisplayPort".into();
+    }
+    match v.strip_prefix("HDMI") {
+        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("HDMI {n}"),
+        _ => v.to_string(),
+    }
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -1592,6 +1847,12 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                     app.look_due.set(None);
                     app.detect_displays();
+                }
+                TIMER_TOOLTIP => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP);
+                    }
+                    app.write_tooltip();
                 }
                 TIMER_UPDATE => {
                     unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, updater::TICK_MS, None) };
@@ -1759,6 +2020,68 @@ mod tests {
         let s = MonState::default();
         assert!(s.schedulable());
         assert_eq!(s.range(Setting::Backlight), (0, 50));
+    }
+
+    #[test]
+    fn late_replies_do_not_move_a_slider_back() {
+        let b = Setting::Backlight;
+        let mut m = MonState::default();
+        // Two steps of a drag. The monitor's answer to the first comes after the second.
+        m.values.insert(b, 30);
+        m.sent.insert(Field::Level(b), 8);
+        m.heard_level(b, 20, 7, true);
+        assert_eq!((m.values[&b], m.held.get(&b)), (30, None));
+        // The answer to the last one waits for the slider to be let go.
+        m.heard_level(b, 28, 8, true);
+        assert_eq!((m.values[&b], m.held.get(&b)), (30, Some(&28)));
+        // Later news is taken as it comes, and other settings are not held up.
+        m.heard_level(b, 28, 9, false);
+        m.heard_level(Setting::Volume, 5, 1, false);
+        assert_eq!((m.values[&b], m.values[&Setting::Volume]), (28, 5));
+    }
+
+    #[test]
+    fn a_choice_shows_at_once_and_goes_back_if_refused() {
+        let mut m = MonState { picture_mode: Some("Standard".into()), ..Default::default() };
+        let mode = Field::Choice(Choice::PictureMode);
+        m.sent.insert(mode, 5);
+        m.set_choice(Choice::PictureMode, Some("Movie".into()));
+        // A refresh that began before.
+        m.heard_choice(Choice::PictureMode, Some("Standard".into()), 4);
+        assert_eq!(m.picture_mode.as_deref(), Some("Movie"));
+        m.heard_choice(Choice::PictureMode, Some("Standard".into()), 5);
+        assert_eq!(m.picture_mode.as_deref(), Some("Standard"));
+    }
+
+    #[test]
+    fn a_problem_stays_until_the_same_thing_works() {
+        let level = |s| Some(Field::Level(s));
+        let mut m = MonState::default();
+        let text = problem_text(level(Setting::Contrast), "contrast", "-32002", true, false);
+        m.problem = Some(Problem { field: level(Setting::Contrast), text, at: Instant::now() });
+        // Reading it again, or changing something else, doesn't solve it.
+        m.worked(None);
+        m.worked(level(Setting::Volume));
+        assert!(m.problem(Field::Level(Setting::Contrast)).is_some_and(|t| t.contains("current mode")));
+        assert!(m.problem(Field::Level(Setting::Volume)).is_none());
+        m.worked(level(Setting::Contrast));
+        assert!(m.problem(Field::Level(Setting::Contrast)).is_none());
+    }
+
+    #[test]
+    fn a_monitor_in_the_middle_of_something_is_left_alone() {
+        let mut m = MonState { doing: Some((Doing::TurningOn, Instant::now())), ..Default::default() };
+        assert!(!m.usable());
+        m.doing = Some((Doing::Restarting, Instant::now()));
+        assert_eq!(m.doing(), Some(Doing::Restarting));
+        m.new_worker();
+        assert!(m.usable());
+    }
+
+    #[test]
+    fn inputs_are_named_as_usual() {
+        let named = ["HDMI1", "HDMI2", "DISPLAY PORT", "DisplayPort", "USB-C", "HDMI"].map(input_label);
+        assert_eq!(named, ["HDMI 1", "HDMI 2", "DisplayPort", "DisplayPort", "USB-C", "HDMI"]);
     }
 
     #[test]

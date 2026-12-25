@@ -4,9 +4,10 @@
 use tizen_core::probe::display_choice;
 use tizen_core::{autostart, update, Channel, Choice, FollowPower, Setting};
 
-use crate::app::{Action, App, Kind as MonKind, MonState};
-use crate::flyout::{Flyout, Hit, Page, Section};
-use crate::ui::{glyph, Below, Button, Kind, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
+use crate::app::{Action, App, Doing, Kind as MonKind, MonState, LOCKED};
+use crate::flyout::{self, Flyout, Hit, Page, Section};
+use crate::ui::{glyph, Below, Button, Kind, Link, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
+use crate::worker::{Field, POWER};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PICTURE: [Setting; 5] = [Setting::Contrast, Setting::Sharpness, Setting::Shadow, Setting::Color, Setting::Tint];
@@ -41,9 +42,11 @@ pub fn header(f: &Flyout, app: &App, ui: &mut Ui, page: Page, scrolled: bool) {
 
 pub fn content(app: &App, ui: &mut Ui, page: Page) {
     ui.space(4.0);
-    update_notice(app, ui);
     match page {
-        Page::Main => main_page(app, ui),
+        Page::Main => {
+            update_notice(app, ui);
+            main_page(app, ui);
+        }
         Page::Monitor(i) => match app.flyout.section() {
             Section::Picture => picture_section(app, ui, i),
             Section::Modes => modes_section(app, ui, i),
@@ -55,7 +58,7 @@ pub fn content(app: &App, ui: &mut Ui, page: Page) {
     ui.space(4.0);
 }
 
-/// The update card ("Update and restart", progress, the outcome of a check).
+/// The update card ("Update and restart", progress, what went wrong).
 fn update_notice(app: &App, ui: &mut Ui) {
     let Some(b) = app.updater.banner() else { return };
     ui.notice(&Notice {
@@ -66,6 +69,17 @@ fn update_notice(app: &App, ui: &mut Ui) {
         progress: b.progress,
         button: b.button.map(|label| Button::new(label, Kind::Filled, Hit::Update)),
     });
+}
+
+/// The updates row of the Settings and About pages.
+fn update_row(app: &App) -> Row<'static> {
+    let s = app.updater.status();
+    let row = Row::new(s.title).sub(s.detail).progress(s.progress);
+    let row = if s.error { row.error() } else { row };
+    match s.button {
+        Some((label, kind)) => row.trailing(Trailing::Button(Button::new(label, kind, Hit::Update))),
+        None => row,
+    }
 }
 
 // ---------- main page ----------
@@ -80,13 +94,14 @@ fn main_page(app: &App, ui: &mut Ui) {
         );
         ui.center_button(Button::new("Set up Samsung monitors", Kind::Filled, Hit::Setup));
     } else {
-        let mut rows: Vec<Row> = mons.iter().enumerate().map(|(i, m)| brightness_row(i, m)).collect();
+        let link = app.cfg.borrow().general.link;
+        let mut rows: Vec<Row> = mons.iter().enumerate().map(|(i, m)| brightness_row(i, m, link)).collect();
         if mons.len() > 1 {
             rows.push(
                 Row::new("Sync brightness")
                     .icon(glyph::LINK)
                     .sub("Moving one moves them all")
-                    .trailing(Trailing::Switch(app.cfg.borrow().general.link))
+                    .trailing(Trailing::Switch(link))
                     .hit(Hit::Act(Action::ToggleLink)),
             );
         }
@@ -100,109 +115,120 @@ fn main_page(app: &App, ui: &mut Ui) {
     footer(app, ui);
 }
 
-/// A monitor's name, value and brightness slider. The name leads to its page.
-fn brightness_row(i: usize, m: &MonState) -> Row<'static> {
+/// A monitor's name, value and brightness slider. The name leads to its page. One that
+/// can't be changed now has no slider, but the way to get it back.
+fn brightness_row(i: usize, m: &MonState, link: bool) -> Row<'static> {
+    let row = Row::new(m.name.clone()).title();
+    // Brightness is all a laptop's screen has, so there is no page behind it.
+    let page = m.kind != MonKind::Panel;
+    let row = if page { row.hit(Hit::Page(Page::Monitor(i))) } else { row };
+    let state = |s: &str| if page { Trailing::Next(s.into()) } else { Trailing::Value(s.into()) };
+    // One lost request mustn't take the slider away from under the pointer.
+    let dragged = flyout::dragging().is_some_and(|d| d.mon == i);
+    if !m.usable() && !dragged {
+        let turn_on = || Trailing::Button(Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))));
+        return if let Some(doing) = m.doing() {
+            row.sub(doing.label()).trailing(state(""))
+        } else if m.needs_pair {
+            row.trailing(Trailing::Button(Button::new("Pair", Kind::Tonal, Hit::Pair(i)))).sub("Needs pairing").error()
+        } else if m.standby() {
+            let row = row.sub("In standby").problem(m.problem(POWER));
+            row.trailing(if m.has(Choice::Power) { turn_on() } else { state("Off") })
+        } else {
+            match m.kind {
+                MonKind::Tizen => row.sub("Turned off or out of reach").problem(m.problem(POWER)).trailing(turn_on()),
+                MonKind::Ddc => row.sub("Not answering over DDC/CI").trailing(state("Offline")),
+                MonKind::Panel => row.sub("Windows can't read its brightness").trailing(state("Offline")),
+            }
+        };
+    }
     let value = m.values.get(&Setting::Backlight).copied();
     let slider = Slider {
         value,
         range: m.range(Setting::Backlight),
-        enabled: m.usable() && value.is_some(),
+        enabled: value.is_some(),
         mon: i,
         setting: Setting::Backlight,
         size: Size::M,
+        synced: link,
         icon: Some(glyph::SUN),
     };
-    let row = Row::new(m.name.clone()).title().below(Below::Slider(slider));
-    if m.kind == MonKind::Panel {
-        // Brightness is all it has, so there is no page behind it.
-        return if m.online == Some(false) {
-            row.trailing(Trailing::Value("Offline".into())).sub("Windows can't read its brightness")
-        } else {
-            row.trailing(Trailing::Value(value.map_or_else(|| "…".into(), |v| v.to_string())))
-        };
-    }
-    let row = row.hit(Hit::Page(Page::Monitor(i)));
-    if m.needs_pair {
-        row.trailing(Trailing::Button(Button::new("Pair", Kind::Tonal, Hit::Pair(i)))).sub("Needs pairing").error()
-    } else if m.online == Some(false) && !m.is_tizen() {
-        row.trailing(Trailing::Next("Offline".into())).sub("Not answering over DDC/CI")
-    } else if m.online == Some(false) {
-        row.trailing(Trailing::Next("Offline".into())).sub("Turned off or out of reach")
-    } else if m.standby() {
-        row.trailing(Trailing::Next("Off".into())).sub("In standby")
-    } else {
-        let row = row.trailing(Trailing::Next(value.map_or_else(|| "…".into(), |v| v.to_string())));
-        match (&m.error, m.energy_saving.as_deref()) {
-            (Some(e), _) => row.sub(e.clone()).error(),
-            (None, Some("On")) => row.sub("Energy Saving Solution is on, so brightness is locked").error(),
-            _ => row,
-        }
-    }
+    let problem = m.problem(Field::Level(Setting::Backlight)).or(m.problem(POWER)).or(m.problem(None));
+    let locked = (m.energy_saving.as_deref() == Some("On")).then_some(LOCKED);
+    row.trailing(state(&value.map_or_else(|| "…".into(), |v| v.to_string())))
+        .problem(problem.or(locked))
+        .below(Below::Slider(slider))
+}
+
+/// The hotkeys as the settings file has them. None when there are none.
+fn hotkeys(app: &App) -> Option<String> {
+    let cfg = app.cfg.borrow();
+    let keys: Vec<&str> = [&cfg.general.hotkey_up, &cfg.general.hotkey_down]
+        .map(|k| k.trim())
+        .into_iter()
+        .filter(|k| !k.is_empty())
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(" / "))
 }
 
 /// Schedule or hotkey status, and this build's version.
 fn footer(app: &App, ui: &mut Ui) {
-    let (status, error) = match app.hotkey_problem.borrow().clone() {
-        Some(pr) => (format!("Hotkey problem: {pr}"), true),
-        None => (
-            app.schedule_status().unwrap_or_else(|| {
-                let cfg = app.cfg.borrow();
-                let (up, down) = (cfg.general.hotkey_up.trim(), cfg.general.hotkey_down.trim());
-                match (up.is_empty(), down.is_empty()) {
-                    (true, true) => "Hotkeys off".to_string(),
-                    (false, true) => format!("Hotkey: {up}"),
-                    (true, false) => format!("Hotkey: {down}"),
-                    (false, false) => format!("Hotkeys: {up} / {down}"),
-                }
-            }),
-            false,
-        ),
-    };
-    ui.footer(&status, error, &format!("v{VERSION}"));
+    let version = format!("v{VERSION}");
+    // Moving a slider pauses the schedule: the way back is right there.
+    let on_hold = app.schedule_on_hold();
+    if app.hotkey_problem.borrow().is_some() && !on_hold {
+        let details = Link { label: "Details", hit: Hit::Page(Page::Settings) };
+        return ui.footer("The hotkeys don't work", true, Some(details), &version);
+    }
+    let hotkeys = || hotkeys(app).map_or_else(|| "Hotkeys off".into(), |k| format!("Hotkeys: {k}"));
+    let status = app.schedule_status().unwrap_or_else(hotkeys);
+    let resume = Link { label: "Resume", hit: Hit::Act(Action::ResumeSchedule) };
+    ui.footer(&status, false, on_hold.then_some(resume), &version);
 }
 
 // ---------- a monitor's page ----------
 
-/// Why a monitor's settings can't be changed right now.
-fn unusable_notice(ui: &mut Ui, i: usize, m: &MonState) {
-    if m.needs_pair {
-        ui.notice(&Notice {
-            icon: glyph::ERROR,
-            title: format!("{} needs pairing", m.name),
-            detail: Some("tizenctl has no token for it, or the monitor rejected it.".into()),
-            tone: Tone::Error,
-            progress: None,
-            button: Some(Button::new("Pair", Kind::Danger, Hit::Pair(i))),
-        });
-    } else if m.online == Some(false) {
-        let detail = if !m.is_tizen() {
-            "It is turned off, or DDC/CI is off in its menu. Its settings come back when it answers."
-        } else {
-            "It is turned off or out of reach. Its settings come back when it does."
-        };
-        ui.notice(&Notice {
-            icon: glyph::MONITOR,
-            title: format!("{} is offline", m.name),
-            detail: Some(detail.into()),
-            tone: Tone::Neutral,
-            progress: None,
-            button: None,
-        });
-    } else if m.standby() {
-        let detail = if !m.is_tizen() {
-            "Its settings can be changed once it is on. Some monitors only come back on with their power button."
-        } else {
-            "It is in standby. Its settings can be changed once it is on."
-        };
-        ui.notice(&Notice {
-            icon: glyph::POWER,
-            title: format!("{} is turned off", m.name),
-            detail: Some(detail.into()),
-            tone: Tone::Neutral,
-            progress: None,
-            button: Some(Button::new("Turn on", Kind::Filled, Hit::Act(Action::PowerOn(i)))),
-        });
+/// Why a monitor's settings can't be changed right now, and what to do about it. True
+/// if it says so: then there is nothing else to show, as they can't be read either.
+fn unusable_notice(ui: &mut Ui, i: usize, m: &MonState) -> bool {
+    if m.usable() {
+        return false;
     }
+    let turn_on = || Some(Button::new("Turn on", Kind::Filled, Hit::Act(Action::PowerOn(i))));
+    let (icon, title, detail, button) = if let Some(doing) = m.doing() {
+        let detail = match doing {
+            Doing::TurningOff => "",
+            _ => "This can take up to a minute.",
+        };
+        (glyph::POWER, doing.label().to_string(), detail, None)
+    } else if m.needs_pair {
+        let pair = Button::new("Pair", Kind::Danger, Hit::Pair(i));
+        let detail = "tizenctl has no token for it, or the monitor rejected it.";
+        (glyph::ERROR, format!("{} needs pairing", m.name), detail, Some(pair))
+    } else if m.standby() {
+        let detail = if m.is_tizen() {
+            "It is in standby. Its settings can be changed once it is on."
+        } else {
+            "Its settings can be changed once it is on. Some monitors only come back on with their power button."
+        };
+        (glyph::POWER, format!("{} is turned off", m.name), detail, turn_on().filter(|_| m.has(Choice::Power)))
+    } else if m.is_tizen() {
+        let detail = "It is turned off or out of reach. Its settings come back when it does.";
+        (glyph::MONITOR, format!("{} is offline", m.name), detail, turn_on())
+    } else {
+        let detail = "It is turned off, or DDC/CI is off in its menu. Its settings come back when it answers.";
+        (glyph::MONITOR, format!("{} is offline", m.name), detail, None)
+    };
+    let problem = m.problem(POWER);
+    ui.notice(&Notice {
+        icon,
+        title,
+        detail: Some(problem.unwrap_or(detail).to_string()).filter(|d| !d.is_empty()),
+        tone: if m.needs_pair || problem.is_some() { Tone::Error } else { Tone::Neutral },
+        progress: None,
+        button,
+    });
+    true
 }
 
 fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
@@ -210,10 +236,11 @@ fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
     let slider = Slider {
         value: v,
         range: m.range(s),
-        enabled: m.usable() && v.is_some(),
+        enabled: v.is_some(),
         mon: i,
         setting: s,
         size: Size::Xs,
+        synced: false,
         icon: None,
     };
     // Over DDC/CI, "colour" and "tint" are saturation and hue.
@@ -223,28 +250,31 @@ fn slider_row(i: usize, m: &MonState, s: Setting) -> Row<'static> {
         _ => s.label(),
     };
     Row::new(label)
+        .problem(m.problem(Field::Level(s)))
         .trailing(Trailing::Value(v.map(|v| v.to_string()).unwrap_or_default()))
         .below(Below::Slider(slider))
-        .enabled(m.usable())
+}
+
+fn mute_row(i: usize, m: &MonState) -> Row<'static> {
+    Row::new("Mute")
+        .problem(m.problem(Field::Choice(Choice::Mute)))
+        .trailing(Trailing::Switch(m.mute == Some(true)))
+        .hit(Hit::Act(Action::MuteToggle(i)))
 }
 
 fn picture_section(app: &App, ui: &mut Ui, i: usize) {
     let mons = app.mons.borrow();
     let m = &mons[i];
-    unusable_notice(ui, i, m);
+    if unusable_notice(ui, i, m) {
+        return;
+    }
     if !m.is_tizen() {
         return ddc_picture(ui, i, m);
     }
     let rows: Vec<Row> = PICTURE.iter().map(|&s| slider_row(i, m, s)).collect();
     ui.group(&rows);
     ui.subheader("Sound");
-    ui.group(&[
-        slider_row(i, m, Setting::Volume),
-        Row::new("Mute")
-            .trailing(Trailing::Switch(m.mute == Some(true)))
-            .enabled(m.usable())
-            .hit(Hit::Act(Action::MuteToggle(i))),
-    ]);
+    ui.group(&[slider_row(i, m, Setting::Volume), mute_row(i, m)]);
 }
 
 /// A DDC/CI monitor's picture tab: the levels it has, its colour gains and black
@@ -255,12 +285,7 @@ fn ddc_picture(ui: &mut Ui, i: usize, m: &MonState) {
     let colour: Vec<Row> = COLOUR.iter().filter(|s| has(s)).map(|&s| slider_row(i, m, s)).collect();
     let mut sound: Vec<Row> = has(&Setting::Volume).then(|| slider_row(i, m, Setting::Volume)).into_iter().collect();
     if m.has(Choice::Mute) {
-        sound.push(
-            Row::new("Mute")
-                .trailing(Trailing::Switch(m.mute == Some(true)))
-                .enabled(m.usable())
-                .hit(Hit::Act(Action::MuteToggle(i))),
-        );
+        sound.push(mute_row(i, m));
     }
     if picture.is_empty() && colour.is_empty() && sound.is_empty() {
         ui.caption("Brightness is all it offers");
@@ -282,7 +307,9 @@ fn ddc_picture(ui: &mut Ui, i: usize, m: &MonState) {
 fn modes_section(app: &App, ui: &mut Ui, i: usize) {
     let mons = app.mons.borrow();
     let m = &mons[i];
-    unusable_notice(ui, i, m);
+    if unusable_notice(ui, i, m) {
+        return;
+    }
     // Over DDC/CI: colour presets and display modes, only the lists it has.
     let titles = if !m.is_tizen() {
         [(Choice::ColorTone, "Colour preset"), (Choice::PictureMode, "Display mode"), (Choice::Input, "Input")]
@@ -304,9 +331,10 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
             let chips = items
                 .iter()
                 .enumerate()
-                .map(|(k, it)| Opt::new(&it.label, it.current, Hit::Act(Action::Choose(i, *c, k))).enabled(m.usable()))
+                .map(|(k, it)| Opt::new(&it.label, it.current, Hit::Act(Action::Choose(i, *c, k))))
                 .collect();
             let note = match c {
+                Choice::Input if items.len() > 1 => "Another input takes the PC off this screen".to_string(),
                 _ if !m.is_tizen() => String::new(),
                 Choice::PictureMode if items.len() <= 1 => "Other modes are locked (is Game Mode on?)".to_string(),
                 Choice::ColorTone if !items.iter().any(|it| it.current) => m
@@ -316,7 +344,7 @@ fn modes_section(app: &App, ui: &mut Ui, i: usize) {
                     .unwrap_or_default(),
                 _ => String::new(),
             };
-            Row::new(*title).sub(note).below(Below::Chips(chips)).enabled(m.usable())
+            Row::new(*title).sub(note).problem(m.problem(Field::Choice(*c))).below(Below::Chips(chips))
         })
         .collect();
     ui.group(&rows);
@@ -328,21 +356,25 @@ fn power_section(app: &App, ui: &mut Ui, i: usize) {
     if !m.is_tizen() {
         return ddc_power(ui, i, m);
     }
-    let state = match (m.online, m.power.as_deref()) {
-        (Some(false), _) => "Off or out of reach",
-        (_, Some("powerOn")) => "On",
-        (_, Some("powerOff")) => "Off",
-        (_, Some(other)) => other,
+    let state = match (m.doing(), m.online, m.power.as_deref()) {
+        (Some(doing), ..) => doing.label(),
+        (_, Some(false), _) => "Off or out of reach",
+        (_, _, Some("powerOn")) => "On",
+        (_, _, Some("powerOff")) => "Off",
+        (_, _, Some(other)) => other,
         _ => "Unknown",
     };
+    let idle = m.doing().is_none();
     let on = m.power.as_deref() == Some("powerOn") && m.online != Some(false);
-    ui.group(&[Row::new("Power").icon(glyph::POWER).trailing(Trailing::Value(state.into())).below(Below::Buttons(
-        vec![
-            Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))).enabled(!on && !m.needs_pair),
+    ui.group(&[Row::new("Power")
+        .icon(glyph::POWER)
+        .problem(m.problem(POWER))
+        .trailing(Trailing::Value(state.into()))
+        .below(Below::Buttons(vec![
+            Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))).enabled(!on && idle && !m.needs_pair),
             Button::new("Turn off", Kind::Tonal, Hit::Act(Action::PowerOff(i))).enabled(m.usable()),
             Button::new("Restart", Kind::Outlined, Hit::Act(Action::Reboot(i))).enabled(m.usable()),
-        ],
-    ))]);
+        ]))]);
     ui.group(&[Row::new("Pair again")
         .sub("Only if it stopped accepting tizenctl. Other apps paired with this monitor get signed out.")
         .trailing(Trailing::Launch)
@@ -355,22 +387,24 @@ fn ddc_power(ui: &mut Ui, i: usize, m: &MonState) {
         ui.caption("It can't be turned on or off from here");
         return;
     }
-    let state = match (m.online, m.power.as_deref()) {
-        (Some(false), _) => "Not answering",
-        (_, Some("powerOn")) => "On",
-        (_, Some("powerOff")) => "Off",
-        (_, Some("standby" | "suspend")) => "Standby",
+    let state = match (m.doing(), m.online, m.power.as_deref()) {
+        (Some(doing), ..) => doing.label(),
+        (_, Some(false), _) => "Not answering",
+        (_, _, Some("powerOn")) => "On",
+        (_, _, Some("powerOff")) => "Off",
+        (_, _, Some("standby" | "suspend")) => "Standby",
         _ => "Unknown",
     };
     let on = m.power.as_deref() == Some("powerOn") && m.online != Some(false);
     ui.group(&[Row::new("Power")
         .icon(glyph::POWER)
-        .sub("Some monitors only come back on with their own power button")
+        .problem(m.problem(POWER))
         .trailing(Trailing::Value(state.into()))
         .below(Below::Buttons(vec![
-            Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))).enabled(!on),
+            Button::new("Turn on", Kind::Tonal, Hit::Act(Action::PowerOn(i))).enabled(!on && m.doing().is_none()),
             Button::new("Turn off", Kind::Tonal, Hit::Act(Action::PowerOff(i))).enabled(m.usable()),
         ]))]);
+    ui.note("Some monitors only come back on with their own power button.");
 }
 
 // ---------- settings ----------
@@ -386,15 +420,22 @@ fn settings_page(app: &App, ui: &mut Ui) {
         Row::new("Start with Windows")
             .trailing(Trailing::Switch(autostart::get().is_some()))
             .hit(Hit::Act(Action::Autostart)),
-        Row::new("Schedule")
-            .sub(if has_schedule {
-                app.schedule_status().unwrap_or_default()
-            } else {
-                "Add entries in the settings file to use it".into()
-            })
-            .trailing(Trailing::Switch(schedule_on))
-            .enabled(has_schedule)
-            .hit(Hit::Act(Action::ToggleSchedule)),
+        Row::new("Brightness hotkeys")
+            .sub(hotkeys(app).unwrap_or_else(|| "None. Set them in the settings file.".into()))
+            .problem(app.hotkey_problem.borrow().as_deref())
+            .trailing(Trailing::Launch)
+            .hit(Hit::Act(Action::OpenConfig)),
+        if has_schedule {
+            Row::new("Schedule")
+                .sub(app.schedule_status().unwrap_or_default())
+                .trailing(Trailing::Switch(schedule_on))
+                .hit(Hit::Act(Action::ToggleSchedule))
+        } else {
+            Row::new("Schedule")
+                .sub("None. Add times and levels in the settings file.")
+                .trailing(Trailing::Launch)
+                .hit(Hit::Act(Action::OpenConfig))
+        },
     ];
     if schedule_on {
         rows.push(if app.schedule_paused() {
@@ -414,7 +455,8 @@ fn settings_page(app: &App, ui: &mut Ui) {
         opt("Sleep and display", FollowPower::Display),
     ]))];
     if monitors > 1 {
-        rows.push(Row::new("All monitors").below(Below::Buttons(vec![
+        let doing = app.mons.borrow().iter().find_map(|m| m.doing());
+        rows.push(Row::new("All monitors").sub(doing.map_or("", |d| d.label())).below(Below::Buttons(vec![
             Button::new("Turn on", Kind::Tonal, Hit::Act(Action::AllOn)),
             Button::new("Turn off", Kind::Tonal, Hit::Act(Action::AllOff)),
         ])));
@@ -423,7 +465,6 @@ fn settings_page(app: &App, ui: &mut Ui) {
 
     ui.subheader("Updates");
     let ch = cfg.general.update_channel;
-    let (status, detail) = app.updater.status();
     ui.group(&[
         Row::new("Check automatically")
             .sub("Twice a day, from GitHub")
@@ -438,12 +479,15 @@ fn settings_page(app: &App, ui: &mut Ui) {
                 Opt::new("Stable", ch == Channel::Stable, Hit::Act(Action::Channel(Channel::Stable))),
                 Opt::new("Beta", ch == Channel::Beta, Hit::Act(Action::Channel(Channel::Beta))),
             ])),
-        Row::new(status).sub(detail.unwrap_or_default()).trailing(Trailing::Button(
-            Button::new("Check now", Kind::Tonal, Hit::Act(Action::CheckUpdates)).enabled(!app.updater.busy()),
-        )),
+        update_row(app),
     ]);
 
     ui.subheader("Monitors");
+    let read = match app.read_at() {
+        _ if app.reading() => Trailing::Value("Reading…".into()),
+        Some(t) => Trailing::Value(t.format("%H:%M:%S").to_string()),
+        None => Trailing::None,
+    };
     ui.group(&[
         Row::new("Find and pair Samsung monitors")
             .sub("Opens a console window. DDC/CI monitors and laptop screens are found by themselves.")
@@ -451,6 +495,7 @@ fn settings_page(app: &App, ui: &mut Ui) {
             .hit(Hit::Setup),
         Row::new("Refresh")
             .sub("Read every monitor again, and look for new DDC/CI ones")
+            .trailing(read)
             .hit(Hit::Act(Action::Refresh)),
     ]);
 
@@ -479,12 +524,9 @@ fn about_page(app: &App, ui: &mut Ui) {
             "Version {VERSION} · {channel} channel\nReal brightness control for Samsung Tizen and DDC/CI monitors, and laptop screens."
         ),
     );
-    let (status, detail) = app.updater.status();
     let icon = if app.updater.available().is_some() { glyph::DOWNLOAD } else { glyph::CHECK_CIRCLE };
     ui.group(&[
-        Row::new(status).sub(detail.unwrap_or_default()).icon(icon).trailing(Trailing::Button(
-            Button::new("Check now", Kind::Tonal, Hit::Act(Action::CheckUpdates)).enabled(!app.updater.busy()),
-        )),
+        update_row(app).icon(icon),
         Row::new("Release notes").icon(glyph::DOCUMENT).trailing(Trailing::Launch).hit(Hit::Act(Action::ReleaseNotes)),
         Row::new("Source code")
             .sub(update::PROJECT_PAGE.trim_start_matches("https://"))

@@ -265,14 +265,23 @@ impl Device {
 
     /// Reads every numeric setting in three calls.
     pub fn read_all(&self) -> Result<Vec<(Setting, i64)>> {
-        self.read_all_with_tv().map(|(values, _)| values)
+        Ok(self.read_all_with_tv(&|| false)?.unwrap_or_default().0)
     }
 
     /// Like `read_all`, also returning the `getTVStates` object it fetched
     /// (input, picture mode, mute...), so callers need not ask for it again.
-    pub fn read_all_with_tv(&self) -> Result<Readings> {
+    ///
+    /// It takes three calls. When `stop` is true between two of them, it gives up and
+    /// returns None, so that a change the user is waiting for can go first.
+    pub fn read_all_with_tv(&self, stop: &dyn Fn() -> bool) -> Result<Option<Readings>> {
         let mut out = vec![(Setting::Backlight, self.get(Setting::Backlight)?)];
+        if stop() {
+            return Ok(None);
+        }
         let video = self.video_states().unwrap_or_default();
+        if stop() {
+            return Ok(None);
+        }
         let tv = self.tv_states().unwrap_or_default();
         for s in Setting::TIZEN {
             if let Some((method, field)) = s.snapshot_field() {
@@ -282,7 +291,7 @@ impl Device {
                 }
             }
         }
-        Ok((out, tv))
+        Ok(Some((out, tv)))
     }
 }
 

@@ -5,7 +5,7 @@
 //! events.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +34,26 @@ pub enum Job {
     Reboot,
 }
 
+/// What a request changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Field {
+    Level(Setting),
+    /// Also mute ([`Choice::Mute`]) and power ([`Choice::Power`]).
+    Choice(Choice),
+}
+
+impl Job {
+    /// What it changes. None for the refreshes, which only read.
+    fn field(&self) -> Option<Field> {
+        match self {
+            Job::RefreshQuick | Job::RefreshFull => None,
+            Job::SetChoice(c, _) => Some(Field::Choice(*c)),
+            Job::Mute(_) => Some(Field::Choice(Choice::Mute)),
+            Job::PowerOn { .. } | Job::PowerOff | Job::Reboot => Some(Field::Choice(Choice::Power)),
+        }
+    }
+}
+
 /// A DDC/CI display or laptop screen, shared by its worker and the app.
 pub type SharedVcp = Arc<dyn Vcp + Sync>;
 
@@ -53,56 +73,118 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub enum Event {
     Snapshot(Snapshot),
+    /// A level that was set.
     Value(Setting, i64),
+    /// A level that was only read.
+    Read(Setting, i64),
     Choice(Choice, String),
     Mute(bool),
     PowerDone(String),
-    Error { what: String, err: String, offline: bool, unauthorized: bool, refused: bool },
+    Restarting,
+    /// A full refresh is over, whether or not it worked.
+    Refreshed,
+    Error(Failure),
+}
+
+/// A request that didn't work.
+#[derive(Debug, Default)]
+pub struct Failure {
+    /// What it would have changed. None if it was only reading.
+    pub field: Option<Field>,
+    pub what: String,
+    pub err: String,
+    pub offline: bool,
+    pub unauthorized: bool,
+    pub refused: bool,
+    /// What the monitor has instead, for a level or a choice.
+    pub level: Option<i64>,
+    pub choice: Option<String>,
 }
 
 /// A worker's result, for the app (through [`bus`]).
 pub struct Message {
     /// The worker it is from ([`Worker::id`]).
     pub worker: u32,
+    /// The last request the monitor had been sent by then ([`Worker::set`] and
+    /// [`Worker::job`] number them). What it says about something changed by a later
+    /// one is out of date.
+    pub asof: u64,
     pub event: Event,
 }
+
+/// The number of the newest request to any worker.
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Shared {
     pending: Pending,
-    jobs: VecDeque<Job>,
+    /// With their numbers, in order.
+    jobs: VecDeque<(u64, Job)>,
     /// The job the thread is doing now (a power-on can take a minute).
-    running: Option<Job>,
+    running: Option<(u64, Job)>,
     quit: bool,
 }
 
 impl Shared {
-    /// Queues a job, merging it with what is already waiting.
-    fn push(&mut self, j: Job) {
+    /// Queues a job, merging it with what is already waiting. Returns the number of
+    /// the job that will do it.
+    fn push(&mut self, j: Job) -> u64 {
         // The newest power request wins over the opposite one still in the queue.
         match &j {
-            Job::PowerOn { .. } => self.jobs.retain(|x| !matches!(x, Job::PowerOff)),
-            Job::PowerOff => self.jobs.retain(|x| !matches!(x, Job::PowerOn { .. })),
+            Job::PowerOn { .. } => self.jobs.retain(|(_, x)| !matches!(x, Job::PowerOff)),
+            Job::PowerOff => self.jobs.retain(|(_, x)| !matches!(x, Job::PowerOn { .. })),
             _ => {}
         }
-        // Refreshes are idempotent: never queue two of the same kind. Power-on can
-        // be asked for twice by one wake (resume, then display-on while the first
-        // is still running); once is enough.
-        let dup = match &j {
-            Job::RefreshQuick => self.jobs.iter().any(|x| matches!(x, Job::RefreshQuick | Job::RefreshFull)),
-            Job::RefreshFull => self.jobs.iter().any(|x| matches!(x, Job::RefreshFull)),
-            Job::PowerOn { .. } => self.jobs.iter().chain(&self.running).any(|x| matches!(x, Job::PowerOn { .. })),
-            _ => false,
+        // Refreshes are idempotent: never queue two of the same kind, unless something
+        // is changed in between. Power-on can be asked for twice by one wake (resume,
+        // then display-on while the first is still running); once is enough.
+        let mut refreshes = self.jobs.iter().rev().take_while(|(_, x)| x.field().is_none());
+        let same = match &j {
+            Job::RefreshQuick => refreshes.next(),
+            Job::RefreshFull => refreshes.find(|(_, x)| matches!(x, Job::RefreshFull)),
+            Job::PowerOn { .. } => {
+                self.jobs.iter().chain(&self.running).find(|(_, x)| matches!(x, Job::PowerOn { .. }))
+            }
+            _ => None,
         };
-        if !dup {
-            self.jobs.push_back(j);
+        if let Some((n, _)) = same {
+            return *n;
         }
+        let n = next_request();
+        self.jobs.push_back((n, j));
+        n
     }
 
     /// Whether a power-on still waiting for the monitor should give up.
     fn power_on_cancelled(&self) -> bool {
-        self.quit || self.jobs.iter().any(|j| matches!(j, Job::PowerOff))
+        self.quit || self.jobs.iter().any(|(_, j)| matches!(j, Job::PowerOff))
     }
+
+    /// The next thing to do, and the last request the monitor has seen once it is done:
+    /// a value first (drags stay responsive), then queued jobs in order.
+    fn take(&mut self) -> Option<(Work, u64)> {
+        let newest = REQUESTS.load(Ordering::Relaxed);
+        if let Some((s, t)) = self.pending.take() {
+            return Some((Work::Set(s, t), newest));
+        }
+        let (n, j) = self.jobs.pop_front()?;
+        self.running = Some((n, j.clone()));
+        Some((Work::Job(j), self.jobs.front().map_or(newest, |(next, _)| next - 1)))
+    }
+
+    /// The running job is over. One that was `interrupted` goes back to the front.
+    fn done(&mut self, interrupted: bool) {
+        let job = self.running.take().filter(|_| interrupted && !self.quit);
+        if let Some(j) = job.filter(|_| !self.jobs.iter().any(|(_, x)| matches!(x, Job::RefreshFull))) {
+            self.jobs.push_front(j);
+        }
+    }
+}
+
+/// Numbers a request. Call with the worker's queue locked, so that the numbers in it
+/// are in order.
+fn next_request() -> u64 {
+    REQUESTS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub struct Worker {
@@ -142,7 +224,7 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name(format!("ddc-{name}"))
             .spawn(move || {
-                let post = |event: Event| bus::post(bus::Msg::Worker(Message { worker: id, event }));
+                let post = |asof, event| bus::post(bus::Msg::Worker(Message { worker: id, asof, event }));
                 run_ddc(&d2, &caps, &s2, post)
             })
             .expect("spawn worker");
@@ -162,16 +244,21 @@ impl Worker {
         }
     }
 
-    pub fn set(&self, s: Setting, t: Target) {
+    /// Asks for a change, and returns the number of the request (see [`Message::asof`]).
+    pub fn set(&self, s: Setting, t: Target) -> u64 {
         let (m, cv) = &*self.shared;
-        m.lock().unwrap().pending.push(s, t);
+        let mut g = m.lock().unwrap();
+        g.pending.push(s, t);
         cv.notify_one();
+        next_request()
     }
 
-    pub fn job(&self, j: Job) {
+    /// Queues a job, and returns the number of the request.
+    pub fn job(&self, j: Job) -> u64 {
         let (m, cv) = &*self.shared;
-        m.lock().unwrap().push(j);
+        let n = m.lock().unwrap().push(j);
         cv.notify_one();
+        n
     }
 
     pub fn stop(mut self) {
@@ -194,24 +281,58 @@ enum Work {
     Job(Job),
 }
 
-/// Waits for the next thing to do: a value first (drags stay responsive), then
-/// queued jobs in order. None once the worker is stopped.
-fn next_work((lock, cv): &(Mutex<Shared>, Condvar)) -> Option<Work> {
+/// Waits for the next thing to do ([`Shared::take`]). None once the worker is stopped.
+fn next_work((lock, cv): &(Mutex<Shared>, Condvar)) -> Option<(Work, u64)> {
     let mut g = lock.lock().unwrap();
     loop {
         if g.quit {
             return None;
         }
-        if let Some((s, t)) = g.pending.take() {
-            return Some(Work::Set(s, t));
-        }
-        if let Some(j) = g.jobs.pop_front() {
-            g.running = Some(j.clone());
-            return Some(Work::Job(j));
+        if let Some(work) = g.take() {
+            return Some(work);
         }
         g = cv.wait(g).unwrap();
     }
 }
+
+/// What a job did: its results, or None when it was interrupted.
+type Outcome = Result<Option<Vec<Event>>, Error>;
+
+/// Whether a refresh should stop and let a change go first. A full one takes about a
+/// second, and starts when the panel opens: just before the user moves a slider.
+fn changes_wait(lock: &Mutex<Shared>) -> bool {
+    let g = lock.lock().unwrap();
+    g.quit || !g.pending.is_empty()
+}
+
+/// Reports what a job did, and takes it off the queue. `read` reads a choice back that
+/// couldn't be set.
+fn finish(
+    lock: &Mutex<Shared>,
+    j: &Job,
+    result: Outcome,
+    read: impl Fn(Choice) -> Result<String, Error>,
+    post: impl Fn(Event),
+) {
+    let interrupted = matches!(result, Ok(None));
+    match result {
+        Ok(events) => events.into_iter().flatten().for_each(&post),
+        Err(e) => {
+            let mut f = failure(job_name(j), j.field(), &e);
+            if let (Some(Field::Choice(c)), false) = (f.field, f.offline || f.field == Some(POWER)) {
+                f.choice = read(c).ok();
+            }
+            post(Event::Error(f));
+        }
+    }
+    if matches!(j, Job::RefreshFull) && !interrupted {
+        post(Event::Refreshed);
+    }
+    lock.lock().unwrap().done(interrupted);
+}
+
+/// Switching a monitor on or off, or restarting it.
+pub const POWER: Field = Field::Choice(Choice::Power);
 
 type Known = HashMap<Setting, (i64, Instant)>;
 
@@ -219,17 +340,11 @@ type Known = HashMap<Setting, (i64, Instant)>;
 const FRESH: Duration = Duration::from_secs(5);
 
 fn run(monitor: Monitor, id: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
-    let post = |event: Event| bus::post(bus::Msg::Worker(Message { worker: id, event }));
+    let post = |asof, event| bus::post(bus::Msg::Worker(Message { worker: id, asof, event }));
     let dev = match monitor.device() {
         Ok(d) => d,
         Err(e) => {
-            post(Event::Error {
-                what: "config".into(),
-                err: e.to_string(),
-                offline: false,
-                unauthorized: e.needs_pairing(),
-                refused: false,
-            });
+            post(0, Event::Error(Failure { offline: false, refused: false, ..failure("config", None, &e) }));
             return;
         }
     };
@@ -237,7 +352,8 @@ fn run(monitor: Monitor, id: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
     // monitor's own remote, the CLI or a picture-mode change can move values behind our back.
     let mut known: Known = HashMap::new();
     let (lock, _) = &*shared;
-    while let Some(work) = next_work(&shared) {
+    while let Some((work, asof)) = next_work(&shared) {
+        let post = |event| post(asof, event);
         // Checked while a power-on waits. Giving up clears `running` in the same
         // step, so a power-on asked for right after is queued, not taken as a duplicate.
         let cancelled = || {
@@ -256,7 +372,7 @@ fn run(monitor: Monitor, id: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
                         None => match dev.get(s) {
                             Ok(v) => Some(v),
                             Err(e) => {
-                                post(error_event(s.name(), &e));
+                                post(Event::Error(failure(s.name(), Some(Field::Level(s)), &e)));
                                 continue;
                             }
                         },
@@ -271,21 +387,20 @@ fn run(monitor: Monitor, id: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
                     }
                     Err(e) => {
                         known.remove(&s);
-                        post(error_event(s.name(), &e));
+                        let mut f = failure(s.name(), Some(Field::Level(s)), &e);
                         // Re-read so the UI shows the truth.
-                        if let Ok(v) = dev.get(s) {
-                            known.insert(s, (v, Instant::now()));
-                            post(Event::Value(s, v));
+                        if !f.offline {
+                            f.level = dev.get(s).ok();
+                            known.extend(f.level.map(|v| (s, (v, Instant::now()))));
                         }
+                        post(Event::Error(f));
                     }
                 }
             }
             Work::Job(j) => {
-                match do_job(&dev, &monitor, &j, &mut known, &cancelled) {
-                    Ok(events) => events.into_iter().for_each(&post),
-                    Err(e) => post(error_event(job_name(&j), &e)),
-                }
-                lock.lock().unwrap().running = None;
+                let waiting = || changes_wait(lock);
+                let result = do_job(&dev, &monitor, &j, &mut known, &cancelled, &waiting);
+                finish(lock, &j, result, |c| dev.get_choice(c), post);
             }
         }
     }
@@ -294,10 +409,11 @@ fn run(monitor: Monitor, id: u32, shared: Arc<(Mutex<Shared>, Condvar)>) {
 /// A DDC/CI display's (or laptop screen's) worker. Like [`run`], but the monitor reports each setting's
 /// range, has no pairing and no network, and power is a plain on/off value. `display`
 /// can be replaced while it runs ([`Worker::use_display`]).
-fn run_ddc(display: &Mutex<SharedVcp>, caps: &Caps, shared: &(Mutex<Shared>, Condvar), post: impl Fn(Event)) {
+fn run_ddc(display: &Mutex<SharedVcp>, caps: &Caps, shared: &(Mutex<Shared>, Condvar), post: impl Fn(u64, Event)) {
     let mut known: Known = HashMap::new();
     let mut ranges: HashMap<Setting, Range> = HashMap::new();
-    while let Some(work) = next_work(shared) {
+    while let Some((work, asof)) = next_work(shared) {
+        let post = |event| post(asof, event);
         let vcp = Arc::clone(&display.lock().unwrap());
         let vcp: &dyn Vcp = &*vcp;
         match work {
@@ -312,7 +428,7 @@ fn run_ddc(display: &Mutex<SharedVcp>, caps: &Caps, shared: &(Mutex<Shared>, Con
                             (Some(v), r)
                         }
                         Err(e) => {
-                            post(error_event(s.name(), &e));
+                            post(Event::Error(failure(s.name(), Some(Field::Level(s)), &e)));
                             continue;
                         }
                     },
@@ -325,20 +441,18 @@ fn run_ddc(display: &Mutex<SharedVcp>, caps: &Caps, shared: &(Mutex<Shared>, Con
                     }
                     Err(e) => {
                         known.remove(&s);
-                        post(error_event(s.name(), &e));
-                        if let Ok((v, _)) = ddc::get_level(vcp, s) {
-                            known.insert(s, (v, Instant::now()));
-                            post(Event::Value(s, v));
+                        let mut f = failure(s.name(), Some(Field::Level(s)), &e);
+                        if !f.offline {
+                            f.level = ddc::get_level(vcp, s).ok().map(|(v, _)| v);
+                            known.extend(f.level.map(|v| (s, (v, Instant::now()))));
                         }
+                        post(Event::Error(f));
                     }
                 }
             }
             Work::Job(j) => {
-                match ddc_job(vcp, caps, &j, &mut known, &mut ranges) {
-                    Ok(events) => events.into_iter().for_each(&post),
-                    Err(e) => post(error_event(job_name(&j), &e)),
-                }
-                shared.0.lock().unwrap().running = None;
+                let result = ddc_job(vcp, caps, &j, &mut known, &mut ranges, &|| changes_wait(&shared.0));
+                finish(&shared.0, &j, result, |c| ddc::get_choice(vcp, c), post);
             }
         }
     }
@@ -350,8 +464,9 @@ fn ddc_job(
     j: &Job,
     known: &mut Known,
     ranges: &mut HashMap<Setting, Range>,
-) -> Result<Vec<Event>, Error> {
-    Ok(match j {
+    waiting: &dyn Fn() -> bool,
+) -> Outcome {
+    Ok(Some(match j {
         Job::RefreshQuick => {
             let (v, r) = ddc::get_level(vcp, Setting::Backlight)?;
             known.insert(Setting::Backlight, (v, Instant::now()));
@@ -359,7 +474,7 @@ fn ddc_job(
             // Its own button may have turned it off or back on.
             let power = caps.supports(mccs::POWER).then(|| ddc::get_choice(vcp, Choice::Power).ok()).flatten();
             let mut events: Vec<Event> = power.map(|p| Event::Choice(Choice::Power, p)).into_iter().collect();
-            events.push(Event::Value(Setting::Backlight, v));
+            events.push(Event::Read(Setting::Backlight, v));
             events
         }
         Job::RefreshFull => {
@@ -369,6 +484,9 @@ fn ddc_job(
             known.clear();
             let mut snap = Snapshot { power: Some("powerOn".into()), ..Default::default() };
             for s in ddc::settings_of(caps) {
+                if waiting() {
+                    return Ok(None);
+                }
                 let level = if s == Setting::Backlight { Ok((b, r)) } else { ddc::get_level(vcp, s) };
                 if let Ok((v, r)) = level {
                     known.insert(s, (v, now));
@@ -378,6 +496,9 @@ fn ddc_job(
                 }
             }
             for c in caps.choices() {
+                if waiting() {
+                    return Ok(None);
+                }
                 let Ok(v) = ddc::get_choice(vcp, c) else { continue };
                 match c {
                     Choice::Power => snap.power = Some(v),
@@ -406,7 +527,7 @@ fn ddc_job(
             vec![Event::PowerDone("powerOff".into())]
         }
         Job::Reboot => return Err(Error::Unsupported("DDC/CI monitors can't be restarted".into())),
-    })
+    }))
 }
 
 fn job_name(j: &Job) -> &'static str {
@@ -423,13 +544,16 @@ fn job_name(j: &Job) -> &'static str {
     }
 }
 
-fn error_event(what: &str, e: &Error) -> Event {
-    Event::Error {
+fn failure(what: &str, field: Option<Field>, e: &Error) -> Failure {
+    Failure {
+        field,
         what: what.to_string(),
         err: e.to_string(),
         offline: e.is_offline(),
         unauthorized: e.needs_pairing(),
         refused: matches!(e, Error::Refused { .. }),
+        level: None,
+        choice: None,
     }
 }
 
@@ -450,15 +574,16 @@ fn do_job(
     j: &Job,
     known: &mut Known,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<Event>, Error> {
-    Ok(match j {
+    waiting: &dyn Fn() -> bool,
+) -> Outcome {
+    Ok(Some(match j {
         Job::RefreshQuick => {
             let power = power_state(dev)?;
             let mut events: Vec<Event> = power.clone().map(|p| Event::Choice(Choice::Power, p)).into_iter().collect();
             if power.as_deref() != Some("powerOff") {
                 let v = dev.get(Setting::Backlight)?;
                 known.insert(Setting::Backlight, (v, Instant::now()));
-                events.push(Event::Value(Setting::Backlight, v));
+                events.push(Event::Read(Setting::Backlight, v));
             }
             events
         }
@@ -466,9 +591,20 @@ fn do_job(
             let power = power_state(dev)?;
             if power.as_deref() == Some("powerOff") {
                 // Nothing else can be read or changed until it is switched on.
-                return Ok(vec![Event::Choice(Choice::Power, "powerOff".into())]);
+                return Ok(Some(vec![Event::Choice(Choice::Power, "powerOff".into())]));
             }
-            let (values, tv) = dev.read_all_with_tv()?;
+            if waiting() {
+                return Ok(None);
+            }
+            let Some((values, tv)) = dev.read_all_with_tv(waiting)? else { return Ok(None) };
+            if waiting() {
+                return Ok(None);
+            }
+            let color_tone = dev.get_choice(Choice::ColorTone).ok();
+            if waiting() {
+                return Ok(None);
+            }
+            let energy_saving = dev.get_choice(Choice::EnergySaving).ok();
             let now = Instant::now();
             known.clear();
             known.extend(values.iter().map(|(s, v)| (*s, (*v, now))));
@@ -478,9 +614,9 @@ fn do_job(
                 power,
                 input: s("inputSource"),
                 picture_mode: s("pictureMode"),
-                color_tone: dev.get_choice(Choice::ColorTone).ok(),
+                color_tone,
                 mute: s("mute").map(|m| m == "muteOn"),
-                energy_saving: dev.get_choice(Choice::EnergySaving).ok(),
+                energy_saving,
                 ranges: Vec::new(),
             })]
         }
@@ -497,7 +633,7 @@ fn do_job(
         }
         Job::Reboot => {
             dev.reboot()?;
-            vec![Event::PowerDone("reboot".into())]
+            vec![Event::Restarting]
         }
         Job::PowerOn { wol } => match power::power_on(monitor, *wol, Duration::from_secs(60), cancelled)? {
             WakeOutcome::Direct | WakeOutcome::RemoteKey | WakeOutcome::AfterWait => {
@@ -508,7 +644,7 @@ fn do_job(
                 return Err(Error::Other("the monitor did not come back on the network".into()));
             }
         },
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -518,7 +654,7 @@ mod tests {
     fn kinds(s: &Shared) -> Vec<&'static str> {
         s.jobs
             .iter()
-            .map(|j| match j {
+            .map(|(_, j)| match j {
                 Job::RefreshQuick => "quick",
                 Job::RefreshFull => "full",
                 Job::PowerOn { .. } => "on",
@@ -535,6 +671,63 @@ mod tests {
         s.push(Job::RefreshQuick);
         s.push(Job::RefreshFull);
         assert_eq!(kinds(&s), ["full"]);
+    }
+
+    #[test]
+    fn a_change_is_read_back_after_it() {
+        // The first refresh runs before the change, so it doesn't stand in for the second.
+        let mut s = Shared::default();
+        let first = s.push(Job::RefreshFull);
+        s.push(Job::SetChoice(Choice::PictureMode, "Movie".into()));
+        assert!(s.push(Job::RefreshFull) > first);
+        s.push(Job::RefreshQuick);
+        assert_eq!(kinds(&s), ["full", "other", "full"]);
+    }
+
+    #[test]
+    fn results_say_which_requests_they_include() {
+        let mut s = Shared::default();
+        s.push(Job::RefreshFull);
+        let choice = s.push(Job::SetChoice(Choice::PictureMode, "Movie".into()));
+        // Read before the choice is made: what it says about the mode is out of date.
+        let (_, asof) = s.take().unwrap();
+        assert!(asof < choice);
+        s.done(false);
+        let (_, asof) = s.take().unwrap();
+        assert!(asof >= choice);
+        s.done(false);
+        // A level set after the last one was sent.
+        s.pending.push(Setting::Backlight, Target::Abs(10));
+        let first = next_request();
+        let (_, asof) = s.take().unwrap();
+        s.pending.push(Setting::Backlight, Target::Abs(12));
+        let second = next_request();
+        assert!(first <= asof && asof < second);
+    }
+
+    #[test]
+    fn a_change_interrupts_a_full_refresh() {
+        // The refresh takes about ten commands of 30 ms.
+        let mut fake = ddc::FakeDisplay::new();
+        fake.delay = Duration::from_millis(30);
+        let fake = Arc::new(fake);
+        let caps = Caps::parse(&ddc::FakeDisplay::new().capabilities().unwrap());
+        let display: Mutex<SharedVcp> = Mutex::new(Arc::<ddc::FakeDisplay>::clone(&fake));
+        let shared = (Mutex::new(Shared::default()), Condvar::new());
+        shared.0.lock().unwrap().push(Job::RefreshFull);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| run_ddc(&display, &caps, &shared, move |_, e| tx.send(e).unwrap()));
+            std::thread::sleep(Duration::from_millis(100));
+            shared.0.lock().unwrap().pending.push(Setting::Backlight, Target::Abs(20));
+            let events: Vec<Event> = (0..3).map_while(|_| rx.recv_timeout(Duration::from_secs(5)).ok()).collect();
+            shared.0.lock().unwrap().quit = true;
+            shared.1.notify_one();
+            // The change first, then the refresh, from the start.
+            assert!(matches!(events[0], Event::Value(Setting::Backlight, 20)), "{events:?}");
+            assert!(matches!(&events[1], Event::Snapshot(s) if s.values.contains(&(Setting::Backlight, 20))));
+            assert!(matches!(events[2], Event::Refreshed));
+        });
     }
 
     #[test]
@@ -577,7 +770,7 @@ mod tests {
         work(&mut shared.0.lock().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            s.spawn(|| run_ddc(&display, caps, &shared, move |e| tx.send(e).unwrap()));
+            s.spawn(|| run_ddc(&display, caps, &shared, move |_, e| tx.send(e).unwrap()));
             let events: Vec<Event> = (0..n).map_while(|_| rx.recv_timeout(Duration::from_secs(5)).ok()).collect();
             // Before any assertion: the worker would keep a failed test waiting.
             shared.0.lock().unwrap().quit = true;
@@ -590,7 +783,7 @@ mod tests {
     #[test]
     fn ddc_refresh_reads_values_ranges_and_lists() {
         let fake = Arc::new(ddc::FakeDisplay::new());
-        let events = ddc_events(&fake, |s| s.push(Job::RefreshFull), 1);
+        let events = ddc_events(&fake, |s| _ = s.push(Job::RefreshFull), 1);
         let Event::Snapshot(snap) = &events[0] else { panic!("{events:?}") };
         assert!(snap.values.contains(&(Setting::Backlight, 70)));
         assert!(snap.ranges.contains(&(Setting::Sharpness, (0, 10))));
@@ -606,11 +799,11 @@ mod tests {
     fn a_quick_ddc_refresh_notices_the_power_button() {
         let fake = Arc::new(ddc::FakeDisplay::new());
         fake.set(mccs::POWER, 4).unwrap();
-        let events = ddc_events(&fake, |s| s.push(Job::RefreshQuick), 2);
+        let events = ddc_events(&fake, |s| _ = s.push(Job::RefreshQuick), 2);
         assert!(matches!(&events[0], Event::Choice(Choice::Power, p) if p == "powerOff"), "{events:?}");
-        assert!(matches!(events[1], Event::Value(Setting::Backlight, 70)));
+        assert!(matches!(events[1], Event::Read(Setting::Backlight, 70)));
         fake.set(mccs::POWER, 1).unwrap();
-        let events = ddc_events(&fake, |s| s.push(Job::RefreshQuick), 2);
+        let events = ddc_events(&fake, |s| _ = s.push(Job::RefreshQuick), 2);
         assert!(matches!(&events[0], Event::Choice(Choice::Power, p) if p == "powerOn"), "{events:?}");
     }
 
@@ -679,7 +872,7 @@ mod tests {
         assert!(matches!(&events[1], Event::Choice(Choice::Input, v) if v == "HDMI1"));
         assert!(matches!(events[2], Event::Mute(true)));
         assert!(matches!(&events[3], Event::PowerDone(p) if p == "powerOff"));
-        assert!(matches!(&events[4], Event::Error { what, .. } if what == "reboot"));
+        assert!(matches!(&events[4], Event::Error(f) if f.what == "reboot" && f.field == Some(POWER)));
         let writes = fake.writes.lock().unwrap().clone();
         assert_eq!(writes, [(0x10, 75), (0x60, 0x11), (0x8D, 0x01), (0xD6, 0x04)]);
     }
@@ -705,13 +898,13 @@ mod tests {
     fn ddc_offline_is_reported_as_offline() {
         let fake = Arc::new(ddc::FakeDisplay::new());
         fake.offline.store(true, std::sync::atomic::Ordering::Relaxed);
-        let events = ddc_events(&fake, |s| s.push(Job::RefreshQuick), 1);
-        assert!(matches!(events[0], Event::Error { offline: true, .. }), "{events:?}");
+        let events = ddc_events(&fake, |s| _ = s.push(Job::RefreshQuick), 1);
+        assert!(matches!(events[0], Event::Error(Failure { offline: true, field: None, .. })), "{events:?}");
     }
 
     #[test]
     fn power_off_cancels_a_waiting_power_on() {
-        let mut s = Shared { running: Some(Job::PowerOn { wol: true }), ..Default::default() };
+        let mut s = Shared { running: Some((1, Job::PowerOn { wol: true })), ..Default::default() };
         s.push(Job::PowerOff);
         assert!(s.power_on_cancelled());
         // Switched back on before the power-off ran: the running one carries on.
