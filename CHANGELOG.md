@@ -9,6 +9,12 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.5
+
+- **Animations:** the tray panel now moves the way Material Design does. Switches slide, buttons ripple and tighten their corners when pressed, the line under the tabs glides, and pages slide in and out.
+- **Sliders** glide to the new value when you click them, use a hotkey or change a synced monitor, and so do the bars of the hotkey indicator. While you drag one, it still follows the pointer exactly.
+- **No animations:** turn off "Animation effects" in Windows' accessibility settings, and everything changes at once again.
+
 ## 0.8.0-beta.4
 
 - **Update check on the main page:** after "Up to date", the version comes back by itself after 3 seconds.
