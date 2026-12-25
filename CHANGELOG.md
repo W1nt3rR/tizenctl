@@ -9,6 +9,22 @@ Keep each bullet on one line: GitHub shows a line break in release notes as a ne
 Use full URLs, because relative links don't work in release notes.
 -->
 
+## 0.8.0-beta.1
+
+A smoother tray panel, from a full review of how it looks and works:
+
+- **Steady sliders:** they no longer jump back and forth while you drag them. The handle follows the pointer smoothly, and stays put when you pick it up a little off its middle.
+- **Quicker first change:** a slider you move right after opening the panel no longer waits for the monitors to be read first.
+- **Updates in one place:** "Check now" turns into "Update" right where you clicked, and progress and errors show there too.
+- **Scrolling** a long page with the wheel no longer changes the settings that pass under the pointer.
+- **Refused changes** are explained next to the setting, and the message stays, for example when Energy Saving Solution locks the brightness.
+- **You see what is happening:** a monitor says "Turning on…", "Turning off…" or "Restarting…" until it is done. Modes, inputs and mute respond at once.
+- **Monitors that are off** have a "Turn on" button on the main page instead of a slider that does nothing.
+- **Schedule:** moving a slider pauses it, and "Resume" is now right there on the main page.
+- **Hotkeys** are listed in Settings, which also says when another app already uses them. The indicator has room for longer monitor names.
+- **Calmer pages:** the tabs of a monitor's page stay where they are when you switch between them, and the panel no longer flashes when it changes size.
+- **Back:** the mouse's back button goes back a page.
+
 ## 0.7.1
 
 Fixes from a full review of the code, mostly for DDC/CI monitors and laptop screens:
