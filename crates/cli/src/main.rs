@@ -48,7 +48,7 @@ enum Cmd {
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
     },
-    /// Brightness up by STEP on the 0-50 scale (default from config, 3); DDC/CI
+    /// Brightness up by STEP on the 0-50 scale (default from config, 5); DDC/CI
     /// monitors and laptop screens move by the same fraction of theirs.
     Up { step: Option<i64> },
     /// Brightness down by STEP (see `up`).

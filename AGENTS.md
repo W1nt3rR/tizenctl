@@ -210,6 +210,9 @@ Code rules:
     (`Worker::use_display`).
   - A change of displays must not touch the Samsung monitors' workers or the schedule's
     `Runner`: one may be waiting for a monitor to wake, the other holds manual pauses.
+  - While Windows has the screens off (`App::screens_on`), nothing the user didn't ask for
+    may talk to them: some monitors wake up or flicker. Use `refresh_quietly` and
+    `detect_quietly` for that, and `MonState::resting` for anything new.
   - Set a step with `Target::Rel`, so that a laptop screen with few levels moves
     (`Vcp::step`), and everything else with `Target::Abs`, so that it doesn't flicker.
 - **What the panel shows** (`MonState` in `app.rs`, `Message::asof` in `worker.rs`):

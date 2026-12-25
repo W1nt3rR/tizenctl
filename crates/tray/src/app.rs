@@ -15,9 +15,7 @@ use tizen_core::settings::{self, scale, scale_step, Range};
 use tizen_core::{autostart, update, Choice, Setting, Target};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Power::{
-    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY, POWERBROADCAST_SETTING,
-};
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -248,6 +246,12 @@ impl MonState {
         self.usable() && (self.is_tizen() || self.ranges.contains_key(&Setting::Backlight))
     }
 
+    /// Whether to leave it alone, given whether Windows has the screens on: with them
+    /// off, a DDC/CI monitor sleeps, and some wake up or flicker when asked something.
+    fn resting(&self, screens_on: Option<bool>) -> bool {
+        !self.is_tizen() && screens_on == Some(false)
+    }
+
     /// Whether it has a list setting (every Samsung monitor has them all).
     pub fn has(&self, c: Choice) -> bool {
         self.is_tizen() || self.lists.contains_key(&c)
@@ -343,8 +347,8 @@ pub struct App {
     runner: RefCell<Runner>,
     pub flyout: Flyout,
     pub osd: Osd,
-    power_notify: Cell<Option<HPOWERNOTIFY>>,
-    display_events_seen: Cell<u32>,
+    /// Whether Windows has the screens on. None until it first says so.
+    screens_on: Cell<Option<bool>>,
     last_discovery: Cell<Option<Instant>>,
     discovery_interval: Cell<Duration>,
     discovering: Cell<bool>,
@@ -403,8 +407,7 @@ impl App {
             runner: RefCell::new(Runner::default()),
             flyout: Flyout::default(),
             osd: Osd::default(),
-            power_notify: Cell::new(None),
-            display_events_seen: Cell::new(0),
+            screens_on: Cell::new(None),
             last_discovery: Cell::new(None),
             discovery_interval: Cell::new(DISCOVERY_MIN),
             discovering: Cell::new(false),
@@ -416,6 +419,7 @@ impl App {
 
         app.update_icon();
         app.add_tray_icon();
+        app.watch_screens();
         app.apply_config();
         if demo() {
             let displays = demo_displays(&app.cfg.borrow());
@@ -440,8 +444,8 @@ impl App {
 
     // ---------- config ----------
 
-    /// (Re)starts the Samsung monitors' workers, hotkeys and power hooks from the
-    /// current config. Displays carry on as they are: a look for them picks up what
+    /// (Re)starts the Samsung monitors' workers and the hotkeys from the current
+    /// config. Displays carry on as they are: a look for them picks up what
     /// `[[ddc]]` says.
     fn apply_config(&self) {
         let cfg = self.cfg.borrow().clone();
@@ -470,7 +474,6 @@ impl App {
             }
         }
         self.register_hotkeys(&cfg);
-        self.register_power(&cfg);
         self.runner.borrow_mut().reset();
         self.flyout.clamp_page(self.mons.borrow().len());
         self.update_tooltip();
@@ -830,10 +833,13 @@ impl App {
         Some(n)
     }
 
-    pub fn refresh_all(&self, full: bool) {
+    /// Reads the monitors in the background, without those best left alone just now.
+    fn refresh_quietly(&self, full: bool) {
         let n = self.workers.borrow().len();
         for i in 0..n {
-            self.job(i, if full { Job::RefreshFull } else { Job::RefreshQuick });
+            if !self.mons.borrow().get(i).is_some_and(|m| m.resting(self.screens_on.get())) {
+                self.job(i, if full { Job::RefreshFull } else { Job::RefreshQuick });
+            }
         }
     }
 
@@ -850,7 +856,10 @@ impl App {
     /// that were off or not there before.
     pub fn look_again(&self) {
         self.mons.borrow_mut().iter_mut().for_each(|m| m.problem = None);
-        self.refresh_all(true);
+        let n = self.workers.borrow().len();
+        for i in 0..n {
+            self.job(i, Job::RefreshFull);
+        }
         self.detect_displays();
     }
 
@@ -865,6 +874,14 @@ impl App {
         }
         self.look_due.set(Some(due));
         unsafe { SetTimer(Some(self.hwnd), TIMER_DISPLAYS, wait.as_millis() as u32, None) };
+    }
+
+    /// A look nobody asked for. Not while the screens are off: there is one when they
+    /// come back on.
+    fn detect_quietly(&self) {
+        if self.screens_on.get() != Some(false) {
+            self.detect_displays();
+        }
     }
 
     /// Looks for them in the background; [`App::on_displays`] gets the
@@ -1119,7 +1136,9 @@ impl App {
             let cfg = self.cfg.borrow();
             let names: Vec<String> = {
                 let mons = self.mons.borrow();
-                mons.iter().filter(|m| m.schedulable()).map(|m| m.name.clone()).collect()
+                let screens_on = self.screens_on.get();
+                let ready = mons.iter().filter(|m| m.schedulable() && !m.resting(screens_on));
+                ready.map(|m| m.name.clone()).collect()
             };
             let loc = location(&cfg);
             (self.runner.borrow_mut().due(&cfg.schedule, &chrono::Local::now(), loc, &names), cfg.schedule.enabled)
@@ -1204,25 +1223,39 @@ impl App {
 
     // ---------- power following ----------
 
-    fn register_power(&self, cfg: &Config) {
-        if let Some(h) = self.power_notify.take() {
-            unsafe {
-                let _ = UnregisterPowerSettingNotification(h);
-            }
+    /// Has Windows say when it turns the screens on or off.
+    fn watch_screens(&self) {
+        let r = unsafe {
+            RegisterPowerSettingNotification(
+                HANDLE(self.hwnd.0),
+                &GUID_CONSOLE_DISPLAY_STATE,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        };
+        if let Err(e) = r {
+            log!("display-state notification failed: {e}");
         }
-        if cfg.general.follow_power == FollowPower::Display {
-            self.display_events_seen.set(0);
-            let r = unsafe {
-                RegisterPowerSettingNotification(
-                    HANDLE(self.hwnd.0),
-                    &GUID_CONSOLE_DISPLAY_STATE,
-                    DEVICE_NOTIFY_WINDOW_HANDLE,
-                )
-            };
-            match r {
-                Ok(h) => self.power_notify.set(Some(h)),
-                Err(e) => log!("display-state notification failed: {e}"),
-            }
+    }
+
+    /// Windows turned the screens on or off (dimmed ones are on).
+    fn on_screens(&self, on: bool) {
+        let before = self.screens_on.replace(Some(on));
+        // The first notification just reports the current state.
+        if before.is_none_or(|b| b == on) {
+            return;
+        }
+        if !self.ddc.borrow().is_empty() {
+            log!(
+                "screens {}",
+                if on { "on: checking other displays again" } else { "off: leaving other displays alone" }
+            );
+        }
+        if on {
+            // They wake slowly.
+            self.detect_in(Duration::from_secs(5));
+        }
+        if self.cfg.borrow().general.follow_power == FollowPower::Display {
+            self.power_all(on, if on { "Windows turned displays on" } else { "Windows turned displays off" }, false);
         }
     }
 
@@ -1286,28 +1319,16 @@ impl App {
             // wake timers, wake-on-LAN): refresh, but don't light up the monitors.
             PBT_APMRESUMEAUTOMATIC => {
                 self.runner.borrow_mut().reset();
-                self.refresh_all(true);
+                self.refresh_quietly(true);
                 // Displays wake slowly: look for DDC/CI ones once they have.
                 self.detect_in(Duration::from_secs(5));
             }
             // Sent only when a person woke the PC.
             PBT_APMRESUMESUSPEND if follow != FollowPower::Off => self.power_all(true, "PC resumed by the user", false),
-            PBT_POWERSETTINGCHANGE if follow == FollowPower::Display => {
+            PBT_POWERSETTINGCHANGE => {
                 let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
-                if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE {
-                    return;
-                }
-                let state = setting.Data[0];
-                // The first notification just reports the current state.
-                let seen = self.display_events_seen.get();
-                self.display_events_seen.set(seen + 1);
-                if seen == 0 {
-                    return;
-                }
-                match state {
-                    0 => self.power_all(false, "Windows turned displays off", false),
-                    1 => self.power_all(true, "Windows turned displays on", false),
-                    _ => {}
+                if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                    self.on_screens(setting.Data[0] != 0);
                 }
             }
             _ => {}
@@ -1487,8 +1508,6 @@ impl App {
             }
             Action::Follow(f) => {
                 self.update_config(|c| c.general.follow_power = f);
-                let cfg = self.cfg.borrow().clone();
-                self.register_power(&cfg);
             }
             Action::Autostart => {
                 let r = if autostart::get().is_some() {
@@ -1834,11 +1853,11 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.maybe_rediscover();
                 }
                 TIMER_REFRESH => {
-                    app.refresh_all(false);
+                    app.refresh_quietly(false);
                     let n = app.refresh_ticks.get() + 1;
                     app.refresh_ticks.set(n);
                     if n % DETECT_EVERY == 0 {
-                        app.detect_displays();
+                        app.detect_quietly();
                     }
                 }
                 TIMER_DISPLAYS => {
@@ -1846,7 +1865,7 @@ pub extern "system" fn main_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let _ = KillTimer(Some(hwnd), TIMER_DISPLAYS);
                     }
                     app.look_due.set(None);
-                    app.detect_displays();
+                    app.detect_quietly();
                 }
                 TIMER_TOOLTIP => {
                     unsafe {
@@ -2020,6 +2039,17 @@ mod tests {
         let s = MonState::default();
         assert!(s.schedulable());
         assert_eq!(s.range(Setting::Backlight), (0, 50));
+    }
+
+    #[test]
+    fn other_displays_rest_while_the_screens_are_off() {
+        let state = |kind| MonState { kind, ..Default::default() };
+        for kind in [Kind::Ddc, Kind::Panel] {
+            assert!(state(kind).resting(Some(false)));
+            assert!(!state(kind).resting(Some(true)));
+            assert!(!state(kind).resting(None), "Windows hasn't said yet");
+        }
+        assert!(!state(Kind::Tizen).resting(Some(false)), "it may be switched on by itself");
     }
 
     #[test]

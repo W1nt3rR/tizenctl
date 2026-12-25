@@ -172,7 +172,7 @@ X and restart** when an update is waiting.
 
 | Keys | What they do |
 | --- | --- |
-| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Brightness up or down by 3 (of 50, or the same share of another monitor's scale) on every monitor, from anywhere. Hold to keep going. |
+| <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Brightness up or down by 10% (5 of 50, 10 of 100) on every monitor, from anywhere. Hold to keep going. |
 | <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>PgUp</kbd> <kbd>PgDn</kbd> | In the panel: brightness up or down by 1, or by the step. |
 | <kbd>Tab</kbd>, then <kbd>Enter</kbd> or <kbd>Space</kbd> | Move between controls, and use one. The arrow keys move the slider you last clicked or moved to. |
 | <kbd>Esc</kbd>, or the mouse's back button | Go back. <kbd>Esc</kbd> on the main page closes the panel. |
@@ -218,7 +218,7 @@ The command line and the tray app share it.
 
 ```toml
 [general]
-step = 3                          # hotkey / up / down step, on the 0-50 scale
+step = 5                          # hotkey / up / down step, on the 0-50 scale
 link = true                       # Sync brightness in the tray app
 hotkey_up = "Ctrl+Alt+PageUp"     # modifiers: Ctrl Alt Shift Win; keys: PageUp, F1-F24, A-Z, Num+ ...
 hotkey_down = "Ctrl+Alt+PageDown"
@@ -283,6 +283,8 @@ monitors, and the command line includes them in `list`, `status` and every other
   given names of their own: with one unplugged, the other is the first one.
 - One that stops answering, because it is off or asleep, stays in the tray app as
   **Offline** and comes back by itself.
+- While Windows has the screens off, the tray app doesn't ask them anything, because some
+  monitors wake up or flicker then. The schedule catches up when the screens come back on.
 - Each shows the settings it lists: brightness, contrast, sharpness, saturation, hue, red,
   green and blue gain and black level, volume and mute, plus its **colour presets** (sRGB,
   6500 K, User 1…), **display modes** and **inputs** on its *Mode and input* tab.

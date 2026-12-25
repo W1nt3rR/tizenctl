@@ -109,7 +109,7 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         General {
-            step: 3,
+            step: 5,
             link: true,
             hotkey_up: "Ctrl+Alt+PageUp".into(),
             hotkey_down: "Ctrl+Alt+PageDown".into(),
@@ -431,9 +431,9 @@ mod tests {
     #[test]
     fn empty_and_partial_files_get_defaults() {
         let c = Config::parse("").unwrap();
-        assert_eq!(c.general.step, 3);
-        let c = Config::parse("[general]\nstep = 5\n[[monitor]]\nname='A'\nhost='1.2.3.4'\n").unwrap();
         assert_eq!(c.general.step, 5);
+        let c = Config::parse("[general]\nstep = 2\n[[monitor]]\nname='A'\nhost='1.2.3.4'\n").unwrap();
+        assert_eq!(c.general.step, 2);
         assert_eq!(c.general.hotkey_up, "Ctrl+Alt+PageUp");
         assert_eq!(c.monitors[0].port, 0);
         assert_eq!(c.monitors[0].device().unwrap().port, DEFAULT_PORT);
