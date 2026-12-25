@@ -5,12 +5,14 @@
 //! twice a day. A newer release shows a notification once, an "Update and
 //! restart" item in the menu and a banner on the panel's main page. The Settings
 //! and About pages have a row for updates, where "Check now" shows its outcome and
-//! turns into the button that installs what it found.
+//! turns into the button that installs what it found. The version in the main page's
+//! footer does the same in a word.
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tizen_core::update::{self, Prepared, Release, Version};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 use crate::app::{App, BalloonAction};
@@ -65,17 +67,29 @@ pub struct Status {
     pub button: Option<(&'static str, Kind)>,
 }
 
+/// What the version on the main page can turn into, see [`Updater::word`].
+pub const WORDS: [&str; 5] = [CHECKING, UPDATING, UP_TO_DATE, UPDATE, TRY_AGAIN];
+const CHECKING: &str = "Checking…";
+const UPDATING: &str = "Updating…";
+const UP_TO_DATE: &str = "Up to date";
+const UPDATE: &str = "Update";
+const TRY_AGAIN: &str = "Try again";
+
 #[derive(Default)]
 pub struct Updater {
     phase: Cell<Phase>,
     /// The latest release, when it is newer than this build.
     available: RefCell<Option<Release>>,
+    /// When a check from the panel found it.
+    found: Cell<Option<Instant>>,
     last_check: Cell<Option<SystemTime>>,
     notified: Cell<Option<Version>>,
     /// Why the update failed.
     failed: RefCell<Option<String>>,
     /// Why the last check from the panel failed. Forgotten when the panel closes.
     check_failed: RefCell<Option<String>>,
+    /// The last check from the panel found nothing newer. Forgotten then, too.
+    checked: Cell<bool>,
     /// The release channel changed during a check or an update: what that finds is
     /// for the old one, so look again once it is over.
     recheck: Cell<bool>,
@@ -114,7 +128,7 @@ impl Updater {
         }
         self.phase.set(Phase::Checking);
         if manual {
-            *self.check_failed.borrow_mut() = None;
+            self.dismiss();
         }
         let channel = app.cfg.borrow().general.update_channel;
         std::thread::spawn(move || {
@@ -211,6 +225,7 @@ impl Updater {
                 if release.is_newer() {
                     log!("update check: {v} is available (this is {current})");
                     *self.available.borrow_mut() = Some(release);
+                    self.found.set(watching.then(Instant::now));
                     if !watching && (manual || self.notified.get() != Some(v)) {
                         app.notify(
                             &format!("tizenctl {v} is available"),
@@ -223,6 +238,7 @@ impl Updater {
                 } else {
                     log!("update check: up to date ({current}; latest release {v})");
                     *self.available.borrow_mut() = None;
+                    self.checked.set(watching);
                     if manual && !watching {
                         app.notify(
                             "tizenctl is up to date",
@@ -305,9 +321,14 @@ impl Updater {
         }
     }
 
-    /// The panel closed: forget that a check failed.
+    /// The panel closed: forget how the last check from it went.
     pub fn dismiss(&self) {
         *self.check_failed.borrow_mut() = None;
+        self.checked.set(false);
+    }
+
+    pub fn check_failed(&self) -> bool {
+        self.check_failed.borrow().is_some()
     }
 
     /// The main page's card: an update that is waiting, under way or failed.
@@ -328,14 +349,34 @@ impl Updater {
         })
     }
 
-    /// The button of the banner or the row: install the new release, or look for one.
+    /// The button of the banner or the row, or the version on the main page: install
+    /// the new release, or look for one.
     pub fn on_click(&self, app: &App) {
         if self.available().is_some() {
+            // GitHub answers so fast that the second click of a double click on "Check
+            // now" would start the update.
+            let double = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+            if self.found.get().is_some_and(|t| t.elapsed() < double) {
+                return;
+            }
             self.start(app);
         } else {
             self.check(app, true);
         }
         app.flyout.refit();
+    }
+
+    /// The state of updates in a word, in place of the version on the main page, and
+    /// whether it is only there to be read. None when there is nothing to tell.
+    pub fn word(&self) -> Option<(&'static str, bool)> {
+        match self.phase.get() {
+            Phase::Checking => Some((CHECKING, true)),
+            Phase::Downloading(_) | Phase::Installing => Some((UPDATING, true)),
+            Phase::Idle if self.failed.borrow().is_some() => Some((TRY_AGAIN, false)),
+            Phase::Idle if self.available().is_some() => Some((UPDATE, false)),
+            Phase::Idle if self.check_failed.borrow().is_some() => Some((TRY_AGAIN, false)),
+            Phase::Idle => self.checked.get().then_some((UP_TO_DATE, true)),
+        }
     }
 
     /// The state of updates for a row. Its button stays in the same place, and every
@@ -356,13 +397,13 @@ impl Updater {
             }
             Phase::Idle => {}
         }
-        let again = Some(("Try again", Kind::Tonal));
+        let again = Some((TRY_AGAIN, Kind::Tonal));
         if let Some(e) = self.failed.borrow().clone() {
             return Status { error: true, ..row("The update failed".into(), e, again) };
         }
         if self.available().is_some() {
             let detail = format!("You have {current}");
-            return row(format!("{version} is available"), detail, Some(("Update", Kind::Filled)));
+            return row(format!("{version} is available"), detail, Some((UPDATE, Kind::Filled)));
         }
         if let Some(e) = self.check_failed.borrow().clone() {
             return Status { error: true, ..row("The check failed".into(), e, again) };
@@ -377,4 +418,33 @@ impl Updater {
 
 fn post(ev: Event) {
     bus::post(bus::Msg::Update(ev));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_says_how_the_check_went() {
+        let u = Updater::default();
+        assert_eq!(u.word(), None, "just the version");
+        u.phase.set(Phase::Checking);
+        assert_eq!(u.word(), Some((CHECKING, true)));
+        u.phase.set(Phase::Idle);
+        u.checked.set(true);
+        assert_eq!(u.word(), Some((UP_TO_DATE, true)));
+        u.dismiss();
+        assert_eq!(u.word(), None, "the panel was closed");
+        *u.check_failed.borrow_mut() = Some("no connection".into());
+        assert_eq!(u.word(), Some((TRY_AGAIN, false)));
+        u.dismiss();
+        let version = Version::new(99, 0, 0);
+        *u.available.borrow_mut() = Some(Release { version, prerelease: false, page: String::new(), assets: vec![] });
+        assert_eq!(u.word(), Some((UPDATE, false)));
+        u.phase.set(Phase::Downloading(40));
+        assert_eq!(u.word(), Some((UPDATING, true)));
+        u.phase.set(Phase::Idle);
+        *u.failed.borrow_mut() = Some("cancelled".into());
+        assert_eq!(u.word(), Some((TRY_AGAIN, false)));
+    }
 }

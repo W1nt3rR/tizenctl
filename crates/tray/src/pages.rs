@@ -7,6 +7,7 @@ use tizen_core::{autostart, update, Channel, Choice, FollowPower, Setting};
 use crate::app::{Action, App, Doing, Kind as MonKind, MonState, LOCKED};
 use crate::flyout::{self, Flyout, Hit, Page, Section};
 use crate::ui::{glyph, Below, Button, Kind, Link, Notice, Opt, Row, Size, Slider, Tone, Trailing, Ui};
+use crate::updater;
 use crate::worker::{Field, POWER};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -171,19 +172,32 @@ fn hotkeys(app: &App) -> Option<String> {
     (!keys.is_empty()).then(|| keys.join(" / "))
 }
 
-/// Schedule or hotkey status, and this build's version.
+/// Schedule or hotkey status, and this build's version. Clicking that looks for a new
+/// one, and it says there what came of it.
 fn footer(app: &App, ui: &mut Ui) {
     let version = format!("v{VERSION}");
+    let mut labels = vec![version.as_str()];
+    labels.extend(updater::WORDS);
+    let (label, quiet) = app.updater.word().unwrap_or((&version, true));
+    let right = Link { label, hit: Hit::Update, quiet, labels: &labels };
+
     // Moving a slider pauses the schedule: the way back is right there.
     let on_hold = app.schedule_on_hold();
-    if app.hotkey_problem.borrow().is_some() && !on_hold {
-        let details = Link { label: "Details", hit: Hit::Page(Page::Settings) };
-        return ui.footer("The hotkeys don't work", true, Some(details), &version);
+    let bad_hotkeys = app.hotkey_problem.borrow().is_some() && !on_hold;
+    let link = if bad_hotkeys {
+        Some(Link::new("Details", Hit::Page(Page::Settings)))
+    } else {
+        on_hold.then(|| Link::new("Resume", Hit::Act(Action::ResumeSchedule)))
+    };
+    if app.updater.check_failed() {
+        // There is no room for the reason, but Settings has it.
+        return ui.footer("Couldn't check for updates", true, link, right);
+    }
+    if bad_hotkeys {
+        return ui.footer("The hotkeys don't work", true, link, right);
     }
     let hotkeys = || hotkeys(app).map_or_else(|| "Hotkeys off".into(), |k| format!("Hotkeys: {k}"));
-    let status = app.schedule_status().unwrap_or_else(hotkeys);
-    let resume = Link { label: "Resume", hit: Hit::Act(Action::ResumeSchedule) };
-    ui.footer(&status, false, on_hold.then_some(resume), &version);
+    ui.footer(&app.schedule_status().unwrap_or_else(hotkeys), false, link, right);
 }
 
 // ---------- a monitor's page ----------

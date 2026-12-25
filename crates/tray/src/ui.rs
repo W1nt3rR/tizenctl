@@ -315,6 +315,17 @@ pub struct Slider {
 pub struct Link<'s> {
     pub label: &'s str,
     pub hit: Hit,
+    /// Looks like the text around it.
+    pub quiet: bool,
+    /// The labels it can get. It is as wide as the widest, so that a new one moves
+    /// nothing under the pointer.
+    pub labels: &'s [&'s str],
+}
+
+impl<'s> Link<'s> {
+    pub fn new(label: &'s str, hit: Hit) -> Link<'s> {
+        Link { label, hit, quiet: false, labels: &[] }
+    }
 }
 
 /// What a row shows at its right end.
@@ -574,27 +585,40 @@ impl<'a> Ui<'a> {
         )));
     }
 
-    /// Small text at both ends of a line, and a text button.
-    pub fn footer(&mut self, left: &str, left_error: bool, link: Option<Link>, right: &str) {
+    fn link(&self, l: Link, id: ElementId) -> Stateful<Div> {
+        let t = self.t;
+        let (ty, c) = if l.quiet { (Type::BodySmall, t.on_surface_variant) } else { (Type::LabelMedium, t.primary) };
+        let room = l.labels.iter().map(|s| text(s.to_string(), Type::LabelMedium, c).h_0().invisible());
+        let tab = self.tab(&id);
+        let el = div()
+            .id(id)
+            .h(px(28.0))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .hover(move |s| s.bg(hsla(over(t.bg, c, HOVER))))
+            .active(move |s| s.bg(hsla(over(t.bg, c, PRESS))))
+            .child(text(l.label.to_string(), ty, c))
+            .children(room);
+        control(el, l.hit, t.secondary, tab)
+    }
+
+    /// Small text with a text button after it, and another one at the end of the line.
+    pub fn footer(&mut self, left: &str, left_error: bool, link: Option<Link>, right: Link) {
         let t = self.t;
         let left_color = if left_error { t.error } else { t.on_surface_variant };
         let left = line(left.to_string(), Type::BodySmall, left_color);
         let link = link.map(|l| {
             let id = self.id(l.hit);
-            let tab = self.tab(&id);
-            let el = div()
-                .id(id)
-                .h(px(28.0))
-                .px(px(10.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .rounded_full()
-                .hover(move |s| s.bg(hsla(over(t.bg, t.primary, HOVER))))
-                .active(move |s| s.bg(hsla(over(t.bg, t.primary, PRESS))))
-                .child(text(l.label.to_string(), Type::LabelMedium, t.primary));
-            control(el, l.hit, t.secondary, tab)
+            self.link(l, id)
         });
+        // Not numbered: it keeps the focus when what it does adds a card to the page.
+        let right_id = id(right.hit, 0);
+        let right = self.link(right, right_id);
         self.push(
             div()
                 .h(px(32.0))
@@ -606,7 +630,8 @@ impl<'a> Ui<'a> {
                 .gap(px(8.0))
                 .child(left.flex_1())
                 .children(link)
-                .child(text(right.to_string(), Type::BodySmall, t.on_surface_variant).flex_shrink_0()),
+                // Its widest label, not its edge, lines up with the page.
+                .child(right.mr(px(-12.0))),
         );
     }
 

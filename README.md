@@ -152,7 +152,7 @@ page.
 - **Main page:** a brightness slider per monitor. **Sync brightness** moves them together. A
   monitor that is off has a **Turn on** button instead. The bottom line shows the schedule or
   hotkeys and the version. Moving a slider pauses the schedule until its next change;
-  **Resume** there takes it up again.
+  **Resume** there takes it up again. Click the version to check for updates.
 - **A monitor's page** opens when you click its name:
   - **Picture:** contrast, sharpness, shadow detail, colour, tint, volume and mute.
   - **Mode and input:** picture mode, colour tone and input.
@@ -340,7 +340,7 @@ stable release comes out.
 
 Automatic checks can be turned off in Settings, or with `check_updates = false`. **Check
 now**, in Settings and About, works either way, and turns into **Update** when there is a new
-version. From the command line, `tizenctl update --check` only checks and
+version. So does the version at the bottom of the main page. From the command line, `tizenctl update --check` only checks and
 `tizenctl update` installs; add `--channel beta` or `--channel stable` to override the
 channel once.
 
