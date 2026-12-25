@@ -61,7 +61,7 @@ Name: "{autoprograms}\tizenctl - set up monitors"; Filename: "{cmd}"; Parameters
 
 [Registry]
 ; Same value the app's own "Start with Windows" toggle uses, so both stay in sync.
-Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "tizenctl"; ValueData: """{app}\tizenctl-tray.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "tizenctl"; ValueData: """{app}\tizenctl-tray.exe"""; Tasks: autostart; Flags: uninsdeletevalue; Check: WantAutostart
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:PathWithApp}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
@@ -86,6 +86,15 @@ var
 function RestartTray: Boolean;
 begin
   Result := WizardSilent and TrayWasRunning;
+end;
+
+{ "Start with Windows" can be turned off in the app after it was chosen here. An
+  update repeats the choices of the install before it without asking, so it only
+  renews the entry while there is one. }
+function WantAutostart: Boolean;
+begin
+  Result := not WizardSilent or (WizardForm.PrevAppDir = '') or
+    RegValueExists(HKEY_CURRENT_USER, '{#RunKey}', 'tizenctl');
 end;
 
 function NeedsAddPath(Dir: string): Boolean;

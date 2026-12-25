@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::BOOL;
+use windows::core::{BOOL, HRESULT};
 use windows::Win32::Devices::Display::{
     CapabilitiesRequestAndCapabilitiesReply, DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo,
     GetCapabilitiesStringLength, GetDisplayConfigBufferSizes, GetNumberOfPhysicalMonitorsFromHMONITOR,
@@ -22,7 +22,10 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DISPLAYCONFIG_TARGET_DEVICE_NAME, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    ERROR_GRAPHICS_I2C_DEVICE_DOES_NOT_EXIST, ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA,
+    ERROR_GRAPHICS_I2C_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE, LPARAM, RECT,
+};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
 
 use crate::config::{check_name, Config};
@@ -40,6 +43,11 @@ pub trait Vcp: Send {
     fn get(&self, code: u8) -> Result<(u32, u32)>;
     /// Returns the value set, which on a laptop screen is the nearest it has.
     fn set(&self, code: u8, value: u32) -> Result<u32>;
+    /// Sets a value reached by a step up or down. Like `set`, but a screen with only
+    /// a few levels moves by at least one, so that small steps don't get stuck.
+    fn step(&self, code: u8, value: u32) -> Result<u32> {
+        self.set(code, value)
+    }
     /// The raw capabilities string.
     fn capabilities(&self) -> Result<String>;
 }
@@ -68,6 +76,9 @@ pub struct Info {
 /// A DDC/CI monitor on this PC, or its own screen.
 pub struct Display {
     pub info: Info,
+    /// Its brightness and the range of it, read when it was found. None when it
+    /// didn't answer.
+    pub brightness: Option<(i64, Range)>,
     port: Port,
 }
 
@@ -100,13 +111,22 @@ const GAP: Duration = Duration::from_millis(50);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 impl Display {
+    /// Whether it answered when it was found: it has DDC/CI and is on. Windows
+    /// itself speaks for a laptop screen.
+    pub fn answered(&self) -> bool {
+        self.brightness.is_some() || self.info.link == Link::Panel
+    }
+
     fn error(&self, what: &str) -> Error {
-        let e = windows::core::Error::from_thread();
+        self.failed(what, windows::core::Error::from_thread())
+    }
+
+    fn failed(&self, what: &str, e: windows::core::Error) -> Error {
         Error::Ddc { display: self.info.name.clone(), message: format!("{what}: {}", e.message().trim()) }
     }
 
     /// Runs one command: under the display's lock, after the pause MCCS asks for.
-    fn command<T>(&self, cable: &Cable, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn command<T>(&self, cable: &Cable, f: impl FnOnce() -> T) -> T {
         let _lock = NamedLock::display(&self.info.id, LOCK_WAIT);
         let mut last = cable.last.lock().unwrap();
         if let Some(wait) = last.and_then(|t| GAP.checked_sub(t.elapsed())) {
@@ -122,20 +142,56 @@ impl Display {
             Port::Ddc(c) => c,
             Port::Panel(p) => return p.get(code),
         };
+        self.read(cable, code).map_err(|e| self.failed(&format!("reading {}", mccs::code_name(code)), e))
+    }
+
+    fn read(&self, cable: &Cable, code: u8) -> windows::core::Result<(u32, u32)> {
         self.command(cable, || {
             let (mut cur, mut max) = (0u32, 0u32);
             let ok = unsafe { GetVCPFeatureAndVCPFeatureReply(cable.handle, code, None, &mut cur, Some(&mut max)) };
             if ok == 0 {
-                return Err(self.error(&format!("reading {}", mccs::code_name(code))));
+                return Err(windows::core::Error::from_thread());
             }
             Ok((cur, max))
         })
     }
+
+    /// Reads the brightness of a display just found, which is how a monitor shows
+    /// it has DDC/CI. A `quick` look takes a monitor's first "nobody there" for an
+    /// answer, but still asks again after a garbled reply.
+    fn look(&self, quick: bool) -> Option<(i64, Range)> {
+        let cable = match &self.port {
+            Port::Ddc(c) => c,
+            Port::Panel(_) => return get_level(self, Setting::Backlight).ok(),
+        };
+        for _ in 0..TRIES {
+            match self.read(cable, mccs::BRIGHTNESS) {
+                Ok((cur, max)) => return Some(level(cur, max)),
+                Err(e) if quick && nobody_there(e.code()) => return None,
+                Err(_) => {}
+            }
+        }
+        None
+    }
+}
+
+/// How often a read is tried: monitors garble a reply now and then.
+const TRIES: u32 = 3;
+
+/// What a monitor without DDC/CI (or with it turned off) gives, at once: nothing
+/// took the command. Other errors mean that something is there.
+fn nobody_there(e: HRESULT) -> bool {
+    [
+        ERROR_GRAPHICS_I2C_NOT_SUPPORTED,
+        ERROR_GRAPHICS_I2C_DEVICE_DOES_NOT_EXIST,
+        ERROR_GRAPHICS_I2C_ERROR_TRANSMITTING_DATA,
+    ]
+    .contains(&e)
 }
 
 impl Vcp for Display {
     fn get(&self, code: u8) -> Result<(u32, u32)> {
-        retry(3, || self.get_once(code))
+        retry(TRIES, || self.get_once(code))
     }
 
     fn set(&self, code: u8, value: u32) -> Result<u32> {
@@ -155,6 +211,13 @@ impl Vcp for Display {
                 Ok(value)
             })
         })
+    }
+
+    fn step(&self, code: u8, value: u32) -> Result<u32> {
+        match &self.port {
+            Port::Ddc(_) => self.set(code, value),
+            Port::Panel(p) => p.step(code, value),
+        }
     }
 
     fn capabilities(&self) -> Result<String> {
@@ -192,10 +255,12 @@ fn retry<T>(tries: u32, mut f: impl FnMut() -> Result<T>) -> Result<T> {
 
 // ---------- finding displays ----------
 
-/// The DDC/CI monitors on this PC and then its own screen, named for `cfg` (hidden
-/// ones left out). A monitor only counts if it answers a brightness read. Those
-/// without DDC/CI fail that at once, which is all a `quick` look tries; otherwise a
-/// failed read is tried twice more, for monitors that garble a reply now and then.
+/// The monitors connected to this PC and then its own screen, named for `cfg` (hidden
+/// ones left out). Those that don't answer a brightness read ([`Display::answered`])
+/// are there too: they have no DDC/CI, like the Samsung ones, or are off or busy.
+/// Leaving them out before the names are given would let a monitor take the name of
+/// its silent twin. `quick` doesn't ask a monitor twice when nothing took the first
+/// command.
 pub fn displays(cfg: &Config, quick: bool) -> Vec<Display> {
     let targets = targets();
     let built_in = built_in(&targets);
@@ -203,12 +268,9 @@ pub fn displays(cfg: &Config, quick: bool) -> Vec<Display> {
         .into_iter()
         .filter_map(|(handle, model, id)| {
             let info = Info { id, name: model.clone(), model, link: Link::Ddc };
-            let d = Display { info, port: Port::Ddc(Cable { handle, last: Mutex::new(None) }) };
-            if built_in.iter().any(|p| p.info.id == d.info.id) {
-                return None;
-            }
-            let answers = if quick { d.get_once(mccs::BRIGHTNESS).is_ok() } else { d.get(mccs::BRIGHTNESS).is_ok() };
-            answers.then_some(d)
+            let port = Port::Ddc(Cable { handle, last: Mutex::new(None) });
+            let d = Display { info, brightness: None, port };
+            (!built_in.iter().any(|p| p.info.id == d.info.id)).then_some(d)
         })
         .collect::<Vec<_>>();
     // Last, so opening and closing the lid doesn't move the others.
@@ -217,8 +279,8 @@ pub fn displays(cfg: &Config, quick: bool) -> Vec<Display> {
     found
         .into_iter()
         .filter_map(|mut d| {
-            let info = infos.iter().find(|i| i.id == d.info.id)?.clone();
-            d.info = info;
+            d.info = infos.iter().find(|i| i.id == d.info.id)?.clone();
+            d.brightness = d.look(quick);
             Some(d)
         })
         .collect()
@@ -237,7 +299,7 @@ fn built_in(targets: &HashMap<String, Vec<Target>>) -> Vec<Display> {
             let code = t.id.split('#').next().unwrap_or_default();
             let model = if t.model.is_empty() { code } else { &t.model }.to_string();
             let info = Info { id: t.id.clone(), name: String::new(), model, link: Link::Panel };
-            Some(Display { info, port: Port::Panel(p) })
+            Some(Display { info, brightness: None, port: Port::Panel(p) })
         })
         .collect()
 }
@@ -432,19 +494,38 @@ fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!("this monitor has no {what} over DDC/CI"))
 }
 
+/// The settings a display has. Brightness is always one of them: a display only
+/// counts if it answers that, even when its capabilities can't be read or leave it out.
+pub fn settings_of(caps: &Caps) -> Vec<Setting> {
+    let mut list = caps.settings();
+    if !list.contains(&Setting::Backlight) {
+        list.insert(0, Setting::Backlight);
+    }
+    list
+}
+
+fn level(cur: u32, max: u32) -> (i64, Range) {
+    let max = if max == 0 { 100 } else { max };
+    (cur.min(max) as i64, (0, max as i64))
+}
+
 /// A setting's value and range (0 to the maximum the monitor reports).
 pub fn get_level(v: &dyn Vcp, s: Setting) -> Result<(i64, Range)> {
     let code = mccs::setting_code(s).ok_or_else(|| unsupported(s.name()))?;
     let (cur, max) = v.get(code)?;
-    let max = if max == 0 { 100 } else { max };
-    Ok((cur.min(max) as i64, (0, max as i64)))
+    Ok(level(cur, max))
 }
 
-/// Sets a setting, kept in `range`. Returns the value set.
-pub fn set_level(v: &dyn Vcp, s: Setting, value: i64, range: Range) -> Result<i64> {
+/// Sets a setting to where `t` led, kept in `range`. Returns the value set, which on
+/// a laptop screen is the nearest it has (after a step, always another one).
+pub fn set_level(v: &dyn Vcp, s: Setting, t: settings::Target, value: i64, range: Range) -> Result<i64> {
     let code = mccs::setting_code(s).ok_or_else(|| unsupported(s.name()))?;
-    let value = settings::clamp(value, range).max(0);
-    Ok(v.set(code, value as u32)? as i64)
+    let value = settings::clamp(value, range).max(0) as u32;
+    let set = match t {
+        settings::Target::Abs(_) => v.set(code, value),
+        settings::Target::Rel(_) => v.step(code, value),
+    };
+    set.map(i64::from)
 }
 
 /// A list setting's value, named as in [`mccs`] (`HDMI1`, `6500K`, `powerOn`...).
@@ -632,10 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn brightness_is_always_a_setting() {
+        assert_eq!(settings_of(&Caps::default()), [Setting::Backlight]);
+        assert_eq!(settings_of(&Caps::parse("(vcp(12 62))")), [Setting::Backlight, Setting::Contrast, Setting::Volume]);
+        assert_eq!(settings_of(&Caps::parse("(vcp(10 12))")), [Setting::Backlight, Setting::Contrast]);
+    }
+
+    #[test]
+    fn only_a_missing_monitor_is_not_asked_again() {
+        // What the Samsung monitors give.
+        assert!(nobody_there(HRESULT(0xC0262582_u32 as i32)));
+        // A garbled reply: the wrong checksum.
+        assert!(!nobody_there(HRESULT(0xC026258B_u32 as i32)));
+        assert!(!nobody_there(HRESULT(0)));
+    }
+
+    #[test]
     fn typed_access_on_a_fake_display() {
         let d = FakeDisplay::new();
         assert_eq!(get_level(&d, Setting::Backlight).unwrap(), (70, (0, 100)));
-        assert_eq!(set_level(&d, Setting::Backlight, 140, (0, 100)).unwrap(), 100);
+        assert_eq!(set_level(&d, Setting::Backlight, settings::Target::Abs(140), 140, (0, 100)).unwrap(), 100);
         assert_eq!(get_level(&d, Setting::Sharpness).unwrap(), (5, (0, 10)));
         assert!(matches!(get_level(&d, Setting::Shadow), Err(Error::Unsupported(_))));
         assert_eq!(get_choice(&d, Choice::Input).unwrap(), "DP1");

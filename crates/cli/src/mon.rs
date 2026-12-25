@@ -2,7 +2,7 @@
 //! or a laptop's own screen. They answer the same questions, each on its own scale.
 
 use tizen_core::config::{Config, Monitor};
-use tizen_core::ddc::{self, Display, Link};
+use tizen_core::ddc::{self, Display, Link, Vcp};
 use tizen_core::device::Device;
 use tizen_core::mccs::{self, Caps};
 use tizen_core::settings::{scale_step, Range};
@@ -20,7 +20,8 @@ pub enum Mon<'a> {
 /// The monitors `-m` names (all of them when it names none, or `all`), in order:
 /// Samsung ones as configured, then DDC/CI ones and a laptop's own screen. A Samsung
 /// monitor whose config entry is broken comes with its error. The others are only
-/// looked for when they could be meant.
+/// looked for when they could be meant, and one that doesn't answer is only picked by
+/// its name: the command then tries it properly and says what is wrong.
 pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>>)>> {
     let all = all_meant(names);
     let want = |n: &str| all || names.iter().any(|x| x.eq_ignore_ascii_case(n));
@@ -33,7 +34,7 @@ pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>
                     .monitors
                     .iter()
                     .map(|m| m.name.as_str())
-                    .chain(displays.iter().map(|d| d.info.name.as_str()))
+                    .chain(displays.iter().filter(|d| d.answered()).map(|d| d.info.name.as_str()))
                     .collect();
                 return Err(Error::Config(format!("no monitor named {n:?} (there are: {})", known.join(", "))));
             }
@@ -45,7 +46,8 @@ pub fn select<'a>(cfg: &'a Config, names: &[String]) -> R<Vec<(String, R<Mon<'a>
         .filter(|m| want(&m.name))
         .map(|m| (m.name.clone(), m.device().map(|d| Mon::Tizen(m, d))))
         .collect();
-    out.extend(displays.into_iter().filter(|d| want(&d.info.name)).map(|d| (d.info.name.clone(), Ok(Mon::from(d)))));
+    let picked = displays.into_iter().filter(|d| if all { d.answered() } else { want(&d.info.name) });
+    out.extend(picked.map(|d| (d.info.name.clone(), Ok(Mon::from(d)))));
     if out.is_empty() {
         return Err(Error::Config(
             "no monitors: none are configured (run `tizenctl setup` for Samsung monitors) and none answer DDC/CI"
@@ -118,7 +120,7 @@ impl Mon<'_> {
                 if v == cur {
                     return Ok((v, range));
                 }
-                Ok((ddc::set_level(d, s, v, range)?, range))
+                Ok((ddc::set_level(d, s, t, v, range)?, range))
             }
         }
     }
@@ -131,11 +133,12 @@ impl Mon<'_> {
             Mon::Tizen(_, d) => Ok((d.apply(s, Target::Rel(delta))?, s.range())),
             Mon::Ddc(d) | Mon::Panel(d) => {
                 let (cur, range) = ddc::get_level(d, s)?;
-                let v = Target::Rel(scale_step(delta, s.range(), range)).resolve(range, Some(cur)).unwrap_or(cur);
+                let t = Target::Rel(scale_step(delta, s.range(), range));
+                let v = t.resolve(range, Some(cur)).unwrap_or(cur);
                 if v == cur {
                     return Ok((v, range));
                 }
-                Ok((ddc::set_level(d, s, v, range)?, range))
+                Ok((ddc::set_level(d, s, t, v, range)?, range))
             }
         }
     }
@@ -144,23 +147,15 @@ impl Mon<'_> {
     pub fn read_all(&self) -> R<Vec<(Setting, i64, Range)>> {
         match self {
             Mon::Tizen(_, d) => Ok(d.read_all()?.into_iter().map(|(s, v)| (s, v, s.range())).collect()),
-            Mon::Ddc(d) | Mon::Panel(d) => {
-                let caps = self.caps()?;
-                let mut out = Vec::new();
-                for s in caps.settings() {
-                    // One unreadable setting shouldn't hide the others.
-                    if let Ok((v, range)) = ddc::get_level(d, s) {
-                        out.push((s, v, range));
-                    }
-                }
-                Ok(out)
-            }
+            Mon::Ddc(d) | Mon::Panel(d) => read_levels(d, &self.caps().unwrap_or_default()),
         }
     }
 
+    /// What it says it has. Some monitors never manage to, though their brightness
+    /// works: commands that can do without carry on.
     pub fn caps(&self) -> R<Caps> {
         match self {
-            Mon::Ddc(d) | Mon::Panel(d) => Ok(Caps::parse(&tizen_core::ddc::Vcp::capabilities(d)?)),
+            Mon::Ddc(d) | Mon::Panel(d) => Ok(Caps::parse(&d.capabilities()?)),
             Mon::Tizen(..) => Err(Error::Unsupported("capabilities are a DDC/CI thing".into())),
         }
     }
@@ -208,9 +203,36 @@ impl Mon<'_> {
     }
 }
 
+/// Every setting `caps` lists, with its value and range. Brightness must answer;
+/// another one that doesn't is left out, so that it doesn't hide the others.
+pub fn read_levels(d: &dyn Vcp, caps: &Caps) -> R<Vec<(Setting, i64, Range)>> {
+    let mut out = Vec::new();
+    for s in ddc::settings_of(caps) {
+        match ddc::get_level(d, s) {
+            Ok((v, range)) => out.push((s, v, range)),
+            Err(e) if s == Setting::Backlight => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tizen_core::ddc::FakeDisplay;
+
+    #[test]
+    fn brightness_is_read_without_capabilities() {
+        let d = FakeDisplay::new();
+        assert_eq!(read_levels(&d, &Caps::default()).unwrap(), [(Setting::Backlight, 70, (0, 100))]);
+        // It lists sharpness here but has no saturation to read.
+        let caps = Caps::parse("(vcp(10 87 8A))");
+        let names: Vec<Setting> = read_levels(&d, &caps).unwrap().into_iter().map(|(s, ..)| s).collect();
+        assert_eq!(names, [Setting::Backlight, Setting::Sharpness]);
+        d.offline.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(read_levels(&d, &caps).unwrap_err().is_offline());
+    }
 
     #[test]
     fn levels_on_their_own_scale_say_it() {

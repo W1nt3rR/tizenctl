@@ -143,8 +143,9 @@ fn values(code: u8) -> &'static [(u16, &'static str, &'static str)] {
             (0x05, "Games", "Games"),
             (0x06, "Sports", "Sports"),
             (0x07, "Professional", "Professional"),
-            (0x08, "StandardMedium", "Standard (medium)"),
-            (0x09, "StandardHigh", "Standard (high)"),
+            // Standard, using less power: 08 somewhat less, 09 the least.
+            (0x08, "StandardMedium", "Standard (medium power)"),
+            (0x09, "StandardLow", "Standard (low power)"),
             (0x0A, "Demo", "Demo"),
             (0xF0, "DynamicContrast", "Dynamic contrast"),
         ],
@@ -177,18 +178,23 @@ pub fn value_label(code: u8, v: u16) -> String {
     }
 }
 
-/// The value for a name, a label, or a number (`0x1F` or `31`), for a list code.
+/// The value for a name, a label, or a number (`0x1F` or `31`), for a list code. A
+/// colour temperature may leave out its K. A list value is one byte, so a bigger
+/// number is not one.
 pub fn value_for(code: u8, name: &str) -> Option<u16> {
     let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
     let want = norm(name);
-    if let Some((v, ..)) = values(code).iter().find(|(_, n, l)| norm(n) == want || norm(l) == want) {
+    let kelvin = (code == COLOR_PRESET).then(|| format!("{want}k"));
+    let named = |s: &str| norm(s) == want || kelvin.as_ref().is_some_and(|k| norm(s) == *k);
+    if let Some((v, ..)) = values(code).iter().find(|(_, n, l)| named(n) || named(l)) {
         return Some(*v);
     }
     let name = name.trim();
-    match name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
-        Some(hex) => u16::from_str_radix(hex, 16).ok(),
-        None => name.parse().ok(),
-    }
+    let number = match name.strip_prefix("0x").or_else(|| name.strip_prefix("0X")) {
+        Some(hex) => u8::from_str_radix(hex, 16),
+        None => name.parse::<u8>(),
+    };
+    number.ok().map(u16::from)
 }
 
 /// What a monitor says it supports, from its capabilities string.
@@ -422,6 +428,13 @@ mod tests {
         assert_eq!(value_for(INPUT, "17"), Some(17));
         assert_eq!(value_for(INPUT, "Thunderbolt"), None);
         assert_eq!(value_for(COLOR_PRESET, "6500 K"), Some(0x05));
+        assert_eq!(value_for(COLOR_PRESET, "6500"), Some(0x05));
+        assert_eq!(value_for(COLOR_PRESET, "11500"), Some(0x0A));
+        assert_eq!(value_for(COLOR_PRESET, "5"), Some(0x05));
+        // Not a preset, and too big to be a value.
+        assert_eq!(value_for(COLOR_PRESET, "6400"), None);
+        assert_eq!(value_for(COLOR_PRESET, "0x1964"), None);
+        assert_eq!(value_label(DISPLAY_MODE, 0x09), "Standard (low power)");
         assert_eq!(value_name(POWER, 0x05), "powerOff");
         assert_eq!(value_name(MUTE, 0x01), "muteOn");
     }

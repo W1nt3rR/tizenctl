@@ -53,10 +53,12 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
+    // Bytes, not slices of `s`: a damaged config file can hold any characters.
+    let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    s.as_bytes().chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(p[1])?)).collect()
 }
 
 #[cfg(test)]
@@ -69,6 +71,15 @@ mod tests {
         assert!(p.starts_with(PREFIX));
         assert!(!p.contains("secret"));
         assert_eq!(unprotect(&p).unwrap(), "secret-token");
+    }
+
+    #[test]
+    fn a_damaged_token_is_an_error() {
+        assert_eq!(unhex("00fFa1"), Some(vec![0x00, 0xFF, 0xA1]));
+        // The last ones have an even number of bytes, but not of characters.
+        for bad in ["dpapi:0", "dpapi:zz", "dpapi:+f", "dpapi:a\u{e9}b", "dpapi:\u{20ac}1"] {
+            assert!(matches!(unprotect(bad), Err(Error::Config(_))), "{bad}");
+        }
     }
 
     #[test]

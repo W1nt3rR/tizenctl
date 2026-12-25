@@ -328,7 +328,7 @@ impl Flyout {
         self.requested.set(-1.0);
         if let Some(app) = app() {
             app.osd.hide();
-            app.refresh_all(true);
+            app.look_again();
         }
         send(Cmd::Show);
     }

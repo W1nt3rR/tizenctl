@@ -8,7 +8,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use tizen_core::ddc::{self, Link};
-use tizen_core::{probe, Config, Setting};
+use tizen_core::{probe, Config, Setting, Target};
 
 /// The tests share real monitors, so they must not run at the same time.
 static HARDWARE: Mutex<()> = Mutex::new(());
@@ -91,11 +91,11 @@ fn laptop_screen_set_and_restore() {
     let b = Setting::Backlight;
     let (orig, range) = ddc::get_level(d, b).unwrap();
     let want = if orig > 50 { orig - 10 } else { orig + 10 };
-    let set = ddc::set_level(d, b, want, range);
+    let set = ddc::set_level(d, b, Target::Abs(want), want, range);
     // Windows may glide to the new level.
     std::thread::sleep(std::time::Duration::from_secs(1));
     let read = ddc::get_level(d, b);
-    let restored = ddc::set_level(d, b, orig, range);
+    let restored = ddc::set_level(d, b, Target::Abs(orig), orig, range);
     let set = set.unwrap();
     assert_ne!(set, orig);
     assert_eq!(read.unwrap().0, set, "read back");

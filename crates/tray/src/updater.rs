@@ -72,6 +72,9 @@ pub struct Updater {
     notified: Cell<Option<Version>>,
     failed: Cell<bool>,
     note: RefCell<Option<Note>>,
+    /// The release channel changed during a check or an update: what that finds is
+    /// for the old one, so look again once it is over.
+    recheck: Cell<bool>,
 }
 
 impl Updater {
@@ -118,13 +121,35 @@ impl Updater {
     }
 
     /// The release channel changed: forget what the old one offered and look again.
+    /// An update already under way carries on.
     pub fn channel_changed(&self, app: &App) {
         if self.busy() {
+            self.recheck.set(true);
+            if self.phase.get() == Phase::Checking {
+                self.forget();
+                // The check it turns into was asked for: show it.
+                self.manual.set(true);
+            }
             return;
         }
+        self.forget();
+        self.check(app, true);
+    }
+
+    fn forget(&self) {
         *self.available.borrow_mut() = None;
         self.failed.set(false);
-        self.check(app, true);
+    }
+
+    /// Checks the new channel, if it changed while the updater was busy.
+    fn recheck(&self, app: &App) -> bool {
+        let due = self.recheck.replace(false);
+        if due {
+            log!("the release channel changed meanwhile: checking again");
+            self.forget();
+            self.check(app, true);
+        }
+        due
     }
 
     /// "Update and restart": download, verify, install over this copy, restart.
@@ -169,9 +194,15 @@ impl Updater {
 
     pub fn on_event(&self, app: &App, ev: Event) {
         let current = Version::current();
+        if matches!(ev, Event::Checked { .. }) {
+            self.phase.set(Phase::Idle);
+            if self.recheck(app) {
+                app.flyout.refit();
+                return;
+            }
+        }
         match ev {
             Event::Checked { result: Ok(release), manual } => {
-                self.phase.set(Phase::Idle);
                 self.last_check.set(Some(SystemTime::now()));
                 self.failed.set(false);
                 let v = release.version;
@@ -205,7 +236,6 @@ impl Updater {
             }
             Event::Checked { result: Err(e), manual } => {
                 // Not counted as a check: the next hourly tick tries again.
-                self.phase.set(Phase::Idle);
                 log!("update check failed: {e}");
                 if manual {
                     *self.note.borrow_mut() = Some(Note::CheckFailed(e.clone()));
@@ -252,6 +282,7 @@ impl Updater {
         self.phase.set(Phase::Idle);
         self.failed.set(true);
         app.notify("Update failed", &e, true, BalloonAction::None);
+        self.recheck(app);
     }
 
     /// Starts this program's exe again (just replaced) and quits. The new instance

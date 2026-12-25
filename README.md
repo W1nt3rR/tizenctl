@@ -276,7 +276,10 @@ monitors, and the command line includes them in `list`, `status` and every other
 
 - They are named after their model (`DELL U2723QE`, `DELL U2723QE 2` for a second one). To
   rename one, or hide one you control some other way, add a [`[[ddc]]`
-  entry](#configuration) with the id from `tizenctl list`.
+  entry](#configuration) with the id from `tizenctl list`. Two of the same model are best
+  given names of their own: with one unplugged, the other is the first one.
+- One that stops answering, because it is off or asleep, stays in the tray app as
+  **Offline** and comes back by itself.
 - Each shows the settings it lists: brightness, contrast, sharpness, saturation, hue, red,
   green and blue gain and black level, volume and mute, plus its **colour presets** (sRGB,
   6500 K, User 1…), **display modes** and **inputs** on its *Mode and input* tab.

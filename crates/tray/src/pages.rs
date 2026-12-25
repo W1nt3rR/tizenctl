@@ -450,8 +450,7 @@ fn settings_page(app: &App, ui: &mut Ui) {
             .trailing(Trailing::Launch)
             .hit(Hit::Setup),
         Row::new("Refresh")
-            .sub("Read every monitor's settings again")
-            .enabled(monitors > 0)
+            .sub("Read every monitor again, and look for new DDC/CI ones")
             .hit(Hit::Act(Action::Refresh)),
     ]);
 

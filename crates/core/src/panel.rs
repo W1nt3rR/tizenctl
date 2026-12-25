@@ -68,6 +68,21 @@ impl Panel {
         Ok((u32::try_from(&property(&o, w!("CurrentBrightness"))?)?, bytes(&property(&o, w!("Level"))?)))
     }
 
+    /// Sets the brightness to the level [`pick`] chooses, and returns it.
+    fn change(&self, code: u8, value: u32, step: bool) -> Result<u32> {
+        only_brightness(code)?;
+        let set = || {
+            let wmi = connect()?;
+            let (cur, levels) = self.read(&wmi)?;
+            let level = pick(&levels, cur, value, step);
+            if level != cur {
+                self.write(&wmi, level as u8)?;
+            }
+            Ok(level)
+        };
+        set().map_err(|e| error("set", e))
+    }
+
     fn write(&self, wmi: &IWbemServices, percent: u8) -> Win<()> {
         let method = w!("WmiSetBrightness");
         let (mut class, mut args) = (None, None);
@@ -117,17 +132,11 @@ impl Vcp for Panel {
     }
 
     fn set(&self, code: u8, value: u32) -> Result<u32> {
-        only_brightness(code)?;
-        let set = || {
-            let wmi = connect()?;
-            let (cur, levels) = self.read(&wmi)?;
-            let level = pick(&levels, cur, value);
-            if level != cur {
-                self.write(&wmi, level as u8)?;
-            }
-            Ok(level)
-        };
-        set().map_err(|e| error("set", e))
+        self.change(code, value, false)
+    }
+
+    fn step(&self, code: u8, value: u32) -> Result<u32> {
+        self.change(code, value, true)
     }
 
     fn capabilities(&self) -> Result<String> {
@@ -141,13 +150,14 @@ fn top(levels: &[u8]) -> u32 {
 }
 
 /// The level to set for `want`. Most screens have all of 0-100; some have as few as
-/// ten, and then it is the nearest one. A change too small to reach the next level
-/// goes there anyway, so that small steps don't get stuck.
-fn pick(levels: &[u8], cur: u32, want: u32) -> u32 {
+/// ten, and then it is the nearest one. A `step` too small to reach the next level
+/// goes there anyway, or small steps would get stuck. A value from a slider or the
+/// schedule must not: asking for it again would move the screen back and forth.
+fn pick(levels: &[u8], cur: u32, want: u32, step: bool) -> u32 {
     let want = want.min(top(levels));
     let levels = || levels.iter().map(|&l| u32::from(l));
     let Some(nearest) = levels().min_by_key(|l| l.abs_diff(want)) else { return want };
-    if nearest != cur || want == cur {
+    if !step || nearest != cur || want == cur {
         return nearest;
     }
     let next = if want > cur { levels().filter(|&l| l > cur).min() } else { levels().filter(|&l| l < cur).max() };
@@ -255,28 +265,44 @@ mod tests {
     #[test]
     fn every_percent_is_kept_when_the_screen_has_it() {
         let all: Vec<u8> = (0..=100).collect();
-        assert_eq!(pick(&all, 24, 30), 30);
-        assert_eq!(pick(&all, 24, 24), 24);
-        assert_eq!(pick(&all, 24, 900), 100);
+        for step in [false, true] {
+            assert_eq!(pick(&all, 24, 30, step), 30);
+            assert_eq!(pick(&all, 24, 24, step), 24);
+            assert_eq!(pick(&all, 24, 900, step), 100);
+        }
         assert_eq!(top(&all), 100);
         // A screen that doesn't say gets what was asked for.
-        assert_eq!(pick(&[], 24, 30), 30);
+        assert_eq!(pick(&[], 24, 30, true), 30);
         assert_eq!(top(&[]), 100);
     }
 
     #[test]
-    fn a_coarse_screen_gets_its_nearest_level_and_never_sticks() {
+    fn a_coarse_screen_gets_its_nearest_level_and_steps_never_stick() {
         let tens: Vec<u8> = (0..=9).map(|n| n * 10).collect();
         assert_eq!(top(&tens), 90);
-        assert_eq!(pick(&tens, 20, 57), 60);
-        assert_eq!(pick(&tens, 20, 100), 90);
+        assert_eq!(pick(&tens, 20, 57, false), 60);
+        assert_eq!(pick(&tens, 20, 100, false), 90);
         // Small steps still move, one level at a time, and stop at the ends.
-        assert_eq!(pick(&tens, 50, 52), 60);
-        assert_eq!(pick(&tens, 50, 48), 40);
-        assert_eq!(pick(&tens, 90, 92), 90);
-        assert_eq!(pick(&tens, 0, 0), 0);
+        assert_eq!(pick(&tens, 50, 52, true), 60);
+        assert_eq!(pick(&tens, 50, 48, true), 40);
+        assert_eq!(pick(&tens, 90, 92, true), 90);
+        assert_eq!(pick(&tens, 0, 0, true), 0);
         // Between two levels (set by something else): the nearest one.
-        assert_eq!(pick(&tens, 55, 55), 50);
+        assert_eq!(pick(&tens, 55, 55, true), 50);
+    }
+
+    #[test]
+    fn a_coarse_screen_does_not_flicker_during_a_drag() {
+        let tens: Vec<u8> = (0..=10).map(|n| n * 10).collect();
+        let set = |cur: &mut u32, want| {
+            *cur = pick(&tens, *cur, want, false);
+            *cur
+        };
+        let mut cur = 50;
+        assert_eq!([52, 52, 52].map(|v| set(&mut cur, v)), [50, 50, 50]);
+        let drag: Vec<u32> = (51..=66).map(|v| set(&mut cur, v)).collect();
+        assert!(drag.is_sorted(), "{drag:?}");
+        assert_eq!(drag.last(), Some(&70));
     }
 
     #[test]

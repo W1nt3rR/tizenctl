@@ -19,7 +19,7 @@ use tizen_core::power::{self, WakeOutcome};
 use tizen_core::update::{self, Prepared, Version};
 use tizen_core::{autostart, probe, Channel, Choice, Error, Setting};
 
-use mon::{level_text, only_brightness, Mon};
+use mon::{level_text, only_brightness, read_levels, Mon};
 
 #[derive(Parser)]
 #[command(
@@ -282,7 +282,8 @@ fn run(cli: &Cli) -> R<bool> {
             Ok(ok)
         }
         Cmd::List => {
-            let displays = ddc::displays(&cfg, false);
+            let mut displays = ddc::displays(&cfg, false);
+            displays.retain(|d| d.answered());
             if cli.json {
                 let v: Vec<Value> = cfg
                     .monitors
@@ -426,7 +427,10 @@ fn status(m: &Mon) -> R<Out> {
 /// A DDC/CI monitor: model, power, input, preset and mode, then every level.
 fn ddc_status(m: &Mon) -> R<Out> {
     let Mon::Ddc(d) = m else { unreachable!("only for DDC/CI monitors") };
-    let caps = m.caps()?;
+    let caps = m.caps();
+    let listed = caps.is_ok();
+    let caps = caps.unwrap_or_default();
+    let levels = read_levels(d, &caps)?;
     let mut obj = Map::new();
     let mut head = vec![format!("DDC/CI {}", d.info.model)];
     for (c, label, key) in [
@@ -443,7 +447,6 @@ fn ddc_status(m: &Mon) -> R<Out> {
         }
     }
     let mut lines = vec![head.join("  ")];
-    let levels = m.read_all()?;
     lines.push(format!(
         "    {}",
         levels.iter().map(|(s, v, r)| level_text(*s, *v, *r, true)).collect::<Vec<_>>().join(", ")
@@ -456,6 +459,9 @@ fn ddc_status(m: &Mon) -> R<Out> {
             lines.push(format!("    mute {}", if muted { "on" } else { "off" }));
             obj.insert("mute".into(), json!(muted));
         }
+    }
+    if !listed {
+        lines.push("    note: it didn't say what else it has, so only brightness is shown".into());
     }
     Ok(Out::new(lines.join("\n"), Value::Object(obj)))
 }
@@ -534,8 +540,9 @@ fn ddc_power(m: &Mon, a: PowerAction) -> R<Out> {
             Err(e) if e.is_offline() => Ok(Out::new("off or not answering", json!("unreachable"))),
             Err(e) => Err(e),
         },
-        PowerAction::On => ddc::set_power(d, true, &m.caps()?).map(|_| Out::new("on", json!("powerOn"))),
-        PowerAction::Off => ddc::set_power(d, false, &m.caps()?).map(|_| {
+        // Which "off" it has is all that capabilities are needed for.
+        PowerAction::On => ddc::set_power(d, true, &Caps::default()).map(|_| Out::new("on", json!("powerOn"))),
+        PowerAction::Off => ddc::set_power(d, false, &m.caps().unwrap_or_default()).map(|_| {
             Out::new("powering off (some monitors only come back with their power button)", json!("powerOff"))
         }),
         PowerAction::Reboot => Err(Error::Unsupported("DDC/CI monitors can't be restarted".into())),
@@ -570,31 +577,51 @@ fn vcp_cmd(cli: &Cli, cfg: &Config, code: &str, value: Option<u32>) -> R<bool> {
             Mon::Tizen(..) => return Err(Error::Unsupported("not a DDC/CI monitor".into())),
             Mon::Panel(_) => return Err(Error::Unsupported("a laptop screen has no DDC/CI; use `tizenctl b`".into())),
         };
-        if let Some(v) = value {
-            d.set(code, v)?;
-        }
-        let (cur, max) = d.get(code)?;
-        Ok(Out::new(
-            format!("{code:02X} ({}) {cur} of {max}", mccs::code_name(code)),
-            json!({"code": code, "value": cur, "max": max}),
-        ))
+        vcp_out(d, code, value)
     })
 }
 
-fn prompt(q: &str, default: &str) -> String {
+/// Writes `value` if there is one, then reads the code back. A monitor may stop
+/// answering this PC once it is off or on another input, and that isn't a failure:
+/// then the value sent is the result.
+fn vcp_out(d: &dyn Vcp, code: u8, value: Option<u32>) -> R<Out> {
+    let name = mccs::code_name(code);
+    let set = value.map(|v| d.set(code, v)).transpose()?;
+    let read = match set {
+        Some(_) if matches!(code, mccs::INPUT | mccs::POWER) => None,
+        Some(_) => d.get(code).ok(),
+        None => Some(d.get(code)?),
+    };
+    Ok(match (read, set) {
+        (Some((cur, max)), _) => {
+            Out::new(format!("{code:02X} ({name}) {cur} of {max}"), json!({"code": code, "value": cur, "max": max}))
+        }
+        (None, v) => Out::new(
+            format!("{code:02X} ({name}) set to {}", v.unwrap_or_default()),
+            json!({"code": code, "value": v, "max": null}),
+        ),
+    })
+}
+
+/// Asks for a line of text. An empty answer means `default`, and so does the end of
+/// the input, unless there is no default: then it is None.
+fn prompt(q: &str, default: &str) -> Option<String> {
     if default.is_empty() {
         print!("{q}: ");
     } else {
         print!("{q} [{default}]: ");
     }
     let _ = io::stdout().flush();
+    answer(&mut io::stdin().lock(), default)
+}
+
+fn answer(input: &mut dyn BufRead, default: &str) -> Option<String> {
     let mut s = String::new();
-    let _ = io::stdin().lock().read_line(&mut s);
-    let s = s.trim();
-    if s.is_empty() {
-        default.to_string()
-    } else {
-        s.to_string()
+    let ended = matches!(input.read_line(&mut s), Ok(0) | Err(_));
+    match s.trim() {
+        "" if ended && default.is_empty() => None,
+        "" => Some(default.to_string()),
+        s => Some(s.to_string()),
     }
 }
 
@@ -734,7 +761,8 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
             }
         }
         let taken: Vec<String> = cfg.monitors.iter().map(|m| m.name.clone()).collect();
-        let mut name = prompt("  Name", &discovery::suggest_name(&f.name, &taken));
+        let no_name = || Error::Other("setup needs a name for the monitor, but the input ended".into());
+        let mut name = prompt("  Name", &discovery::suggest_name(&f.name, &taken)).ok_or_else(no_name)?;
         loop {
             let problem = if cfg.monitor(&name).is_some() {
                 Some(format!("{name:?} is taken"))
@@ -743,7 +771,7 @@ fn setup(cfg: &mut Config, scan: bool) -> R<bool> {
             };
             match problem {
                 None => break,
-                Some(p) => name = prompt(&format!("  {p}. Another name"), ""),
+                Some(p) => name = prompt(&format!("  {p}. Another name"), "").ok_or_else(no_name)?,
             }
         }
         let mut m = Monitor::new(&name, &f.host);
@@ -1174,6 +1202,48 @@ mod tests {
             Some("XYZ".into())
         );
         assert_eq!(extract_token("   "), None);
+    }
+
+    #[test]
+    fn a_question_without_an_answer_ends() {
+        let ask = |input: &str, default| answer(&mut input.as_bytes(), default);
+        assert_eq!(ask("Left\r\n", "Monitor"), Some("Left".into()));
+        assert_eq!(ask("\n", "Monitor"), Some("Monitor".into()));
+        assert_eq!(ask("", "Monitor"), Some("Monitor".into()));
+        // Asked again after a name that can't be used: only the end of the input stops it.
+        assert_eq!(ask("\n", ""), Some("".into()));
+        assert_eq!(ask("", ""), None);
+        assert_eq!(ask("Left", ""), Some("Left".into()));
+    }
+
+    #[test]
+    fn vcp_reports_what_it_wrote_when_the_monitor_goes_silent() {
+        use tizen_core::ddc::FakeDisplay;
+        /// Stops answering after a write, like a monitor that switched input.
+        struct GoesSilent(FakeDisplay);
+        impl Vcp for GoesSilent {
+            fn get(&self, code: u8) -> R<(u32, u32)> {
+                self.0.get(code)
+            }
+            fn set(&self, code: u8, value: u32) -> R<u32> {
+                let r = self.0.set(code, value);
+                self.0.offline.store(true, std::sync::atomic::Ordering::Relaxed);
+                r
+            }
+            fn capabilities(&self) -> R<String> {
+                self.0.capabilities()
+            }
+        }
+        for (code, value, text) in [(0x60, 17, "60 (input) set to 17"), (0x10, 40, "10 (brightness) set to 40")] {
+            let d = GoesSilent(FakeDisplay::new());
+            assert_eq!(vcp_out(&d, code, Some(value)).unwrap().text, text);
+            // A read, or a write that fails, is still an error.
+            assert!(vcp_out(&d, code, None).is_err());
+            assert!(vcp_out(&d, code, Some(value)).is_err());
+        }
+        let d = FakeDisplay::new();
+        assert_eq!(vcp_out(&d, 0x10, Some(40)).unwrap().text, "10 (brightness) 40 of 100");
+        assert_eq!(vcp_out(&d, 0x10, None).unwrap().json, json!({"code": 0x10, "value": 40, "max": 100}));
     }
 
     #[test]

@@ -174,6 +174,8 @@ Code rules:
   command line, the config file and the monitor, so never assume they are small. Plain `+`
   wraps in release builds; use saturating operations.
 - **Updates** (`update.rs`, `updater.rs`, installer script):
+  - A silent install repeats the first install's choices, so anything the app can change
+    later (such as "Start with Windows") needs a `Check:` in the installer script.
   - Download only from this repo's release URLs and verify every file against
     `SHA256SUMS.txt` before using it.
   - Never overwrite a running exe. The installer closes the tray app first; a portable
@@ -197,6 +199,16 @@ Code rules:
 - **DDC/CI displays** are found by `ddc::displays` (the tray in the background, the CLI
   with `quick` set) and named from their EDID, or from `[[ddc]]` in the config. Leave them
   out of following the PC's power: Windows already blanks them.
+  - `displays` also returns monitors that don't answer (`Display::answered`), so that names
+    don't depend on who is awake. The tray keeps a silent one it has heard from before, as
+    offline; the CLI only picks one by its name.
+  - Windows drops monitor handles on a display mode change and when a monitor goes away
+    for a moment. Every look hands the new handles to the running workers
+    (`Worker::use_display`).
+  - A change of displays must not touch the Samsung monitors' workers or the schedule's
+    `Runner`: one may be waiting for a monitor to wake, the other holds manual pauses.
+  - Set a step with `Target::Rel`, so that a laptop screen with few levels moves
+    (`Vcp::step`), and everything else with `Target::Abs`, so that it doesn't flicker.
 - **Tray UI:**
   - The right-click menu stays at Open, Settings, About and Exit (plus "Update to X and
     restart"). New features go in the panel: add an `Action` in `app.rs` and a `Row` (or
